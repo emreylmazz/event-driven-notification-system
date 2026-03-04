@@ -19,7 +19,11 @@ func TestRateLimiter_AllowPerSecond(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRedis: %v", err)
 	}
-	defer r.Close()
+	defer func() {
+		if err := r.Close(); err != nil {
+			t.Fatalf("close redis client: %v", err)
+		}
+	}()
 
 	lim := NewRateLimiter(r)
 	ctx := context.Background()
