@@ -187,6 +187,17 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 				Status:    "PENDING",
 			}
 
+			var scheduledPtr *time.Time
+			if strings.TrimSpace(req.ScheduledAt) != "" {
+				t, err := parseTimeAny(strings.TrimSpace(req.ScheduledAt))
+				if err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_scheduled_at"})
+					return
+				}
+				tt := t.UTC()
+				scheduledPtr = &tt
+			}
+
 			// Idempotency
 			idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 
@@ -215,6 +226,23 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 					CorrelationID: n.CorrelationID,
 				}
 				writeJSON(w, http.StatusOK, resp)
+				return
+			}
+
+			if scheduledPtr != nil {
+				// mark scheduled, do not enqueue
+				if err := deps.Repo.MarkScheduled(r.Context(), n.ID, *scheduledPtr); err != nil {
+					logger.Error("mark scheduled failed", "err", err, "id", n.ID)
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
+					return
+				}
+
+				resp := CreateNotificationResponse{
+					ID:            n.ID,
+					Status:        "SCHEDULED",
+					CorrelationID: n.CorrelationID,
+				}
+				writeJSON(w, http.StatusCreated, resp)
 				return
 			}
 

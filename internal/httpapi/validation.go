@@ -2,7 +2,9 @@ package httpapi
 
 import (
 	"errors"
+	"fmt"
 	"strings"
+	"time"
 )
 
 var (
@@ -37,6 +39,16 @@ func validateCreate(req CreateNotificationRequest) error {
 	if ch == "SMS" && len(req.Content) > 300 {
 		return ErrInvalidContent
 	}
+
+	if strings.TrimSpace(req.ScheduledAt) != "" {
+		t, err := parseTimeAny(strings.TrimSpace(req.ScheduledAt))
+		if err != nil {
+			return fmt.Errorf("invalid_scheduled_at")
+		}
+		if t.Before(time.Now().UTC()) {
+			return fmt.Errorf("invalid_scheduled_at")
+		}
+    }
 
 	return nil
 }

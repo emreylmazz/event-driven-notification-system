@@ -63,6 +63,12 @@ type ListByBatchFilter struct {
 	Limit   int
 }
 
+type DueScheduledNotification struct {
+	ID       string
+	Channel  string
+	Priority string
+}
+
 type NotificationRepo struct {
 	pg *Postgres
 }
@@ -717,3 +723,50 @@ LIMIT $2 OFFSET $3;
 	return items, total, nil
 }
 
+func (r *NotificationRepo) MarkScheduled(ctx context.Context, id string, scheduledAt time.Time) error {
+	const q = `
+UPDATE notifications
+SET status='SCHEDULED', scheduled_at=$2, updated_at=NOW()
+WHERE id=$1;
+`
+	_, err := r.pg.Pool.Exec(ctx, q, id, scheduledAt)
+	return err
+}
+
+func (r *NotificationRepo) ClaimDueScheduled(ctx context.Context, limit int) ([]DueScheduledNotification, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	const q = `
+WITH due AS (
+  SELECT id
+  FROM notifications
+  WHERE status='SCHEDULED'
+    AND scheduled_at IS NOT NULL
+    AND scheduled_at <= NOW()
+  ORDER BY scheduled_at ASC
+  LIMIT $1
+  FOR UPDATE SKIP LOCKED
+)
+UPDATE notifications n
+SET status='QUEUED', updated_at=NOW()
+FROM due
+WHERE n.id = due.id
+RETURNING n.id, n.channel, n.priority;
+`
+	rows, err := r.pg.Pool.Query(ctx, q, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []DueScheduledNotification
+	for rows.Next() {
+		var x DueScheduledNotification
+		if err := rows.Scan(&x.ID, &x.Channel, &x.Priority); err != nil {
+			return nil, err
+		}
+		out = append(out, x)
+	}
+	return out, rows.Err()
+}

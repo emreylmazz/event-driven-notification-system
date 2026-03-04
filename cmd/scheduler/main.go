@@ -69,7 +69,22 @@ func main() {
 				}
 			}
 
-			// 2) Recover stuck PROCESSING notifications (crash/kill safety)
+			// 2) Enqueue due scheduled notifications (SCHEDULED + scheduled_at <= now)
+			due, err := repo.ClaimDueScheduled(ctx, 200)
+			if err != nil {
+				logger.Error("claim due scheduled failed", "err", err)
+			} else {
+				for _, x := range due {
+					if err := enq.Enqueue(ctx, x.Channel, x.Priority, x.ID); err != nil {
+						logger.Error("enqueue scheduled failed", "err", err, "id", x.ID, "channel", x.Channel)
+						_ = repo.MarkFailed(ctx, x.ID)
+						continue
+					}
+					logger.Info("scheduled enqueued", "id", x.ID, "channel", x.Channel, "priority", x.Priority)
+				}
+			}
+
+			// 3) Recover stuck PROCESSING notifications (crash/kill safety)
 			stuck, err := repo.ListStuckProcessing(ctx, stuckAfter, 50)
 			if err != nil {
 				logger.Error("list stuck processing failed", "err", err)
