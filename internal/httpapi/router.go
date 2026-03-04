@@ -33,6 +33,7 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 
 	// healthz
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		lg := observability.LoggerFromContext(r.Context(), logger)
 		dbErr := deps.PG.Ping(r.Context())
 		rdErr := deps.Redis.Ping(r.Context())
 
@@ -49,11 +50,11 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 			code = http.StatusServiceUnavailable
 			if dbErr != nil {
 				resp.DB = "error"
-				logger.Error("healthz db ping failed", "err", dbErr)
+				lg.Error("healthz db ping failed", "err", dbErr)
 			}
 			if rdErr != nil {
 				resp.Redis = "error"
-				logger.Error("healthz redis ping failed", "err", rdErr)
+				lg.Error("healthz redis ping failed", "err", rdErr)
 			}
 		}
 
@@ -62,6 +63,7 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 
 	// GET /v1/notifications (list)  OR  POST /v1/notifications (create)
 	mux.HandleFunc("/v1/notifications", func(w http.ResponseWriter, r *http.Request) {
+		lg := observability.LoggerFromContext(r.Context(), logger)
 		switch r.Method {
 
 		case http.MethodGet:
@@ -115,7 +117,7 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 				Limit:   limit,
 			})
 			if err != nil {
-				logger.Error("list notifications failed", "err", err)
+				lg.Error("list notifications failed", "err", err)
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
 				return
 			}
@@ -206,13 +208,13 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 				var err error
 				created, err = deps.Repo.CreateWithIdempotency(r.Context(), idemKey, n)
 				if err != nil {
-					logger.Error("create with idempotency db failed", "err", err)
+					lg.Error("create with idempotency db failed", "err", err)
 					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
 					return
 				}
 			} else {
 				if err := deps.Repo.Create(r.Context(), n); err != nil {
-					logger.Error("create notification db failed", "err", err)
+					lg.Error("create notification db failed", "err", err)
 					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
 					return
 				}
@@ -232,7 +234,7 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 			if scheduledPtr != nil {
 				// mark scheduled, do not enqueue
 				if err := deps.Repo.MarkScheduled(r.Context(), n.ID, *scheduledPtr); err != nil {
-					logger.Error("mark scheduled failed", "err", err, "id", n.ID)
+					lg.Error("mark scheduled failed", "err", err, "id", n.ID)
 					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
 					return
 				}
@@ -248,14 +250,14 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 
 			// enqueue
 			if err := deps.Enqueuer.Enqueue(r.Context(), n.Channel, n.Priority, n.ID); err != nil {
-				logger.Error("enqueue failed", "err", err, "id", n.ID)
+				lg.Error("enqueue failed", "err", err, "id", n.ID)
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "enqueue_error"})
 				return
 			}
 
 			// mark queued
 			if err := deps.Repo.SetStatusQueued(r.Context(), n.ID); err != nil {
-				logger.Error("set queued failed", "err", err, "id", n.ID)
+				lg.Error("set queued failed", "err", err, "id", n.ID)
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
 				return
 			}
@@ -277,6 +279,7 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 	// GET /v1/notifications/{id}
 	// POST /v1/notifications/{id}/cancel
 	mux.HandleFunc("/v1/notifications/", func(w http.ResponseWriter, r *http.Request) {
+		lg := observability.LoggerFromContext(r.Context(), logger)
 		path := strings.TrimPrefix(r.URL.Path, "/v1/notifications/")
 		path = strings.Trim(path, "/")
 		if path == "" {
@@ -301,7 +304,7 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 
 			n, err := deps.Repo.GetByID(r.Context(), id)
 			if err != nil {
-				logger.Error("get notification failed", "err", err, "id", id)
+				lg.Error("get notification failed", "err", err, "id", id)
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
 				return
 			}
@@ -312,7 +315,7 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 
 			attempts, err := deps.Repo.ListAttempts(r.Context(), id)
 			if err != nil {
-				logger.Error("list attempts failed", "err", err, "id", id)
+				lg.Error("list attempts failed", "err", err, "id", id)
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
 				return
 			}
@@ -370,7 +373,7 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 
 			canceled, exists, currentStatus, err := deps.Repo.CancelIfPendingOrQueued(r.Context(), id)
 			if err != nil {
-				logger.Error("cancel notification failed", "err", err, "id", id)
+				lg.Error("cancel notification failed", "err", err, "id", id)
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
 				return
 			}
@@ -400,6 +403,7 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 
 	// POST /v1/notifications/batch
 	mux.HandleFunc("/v1/notifications/batch", func(w http.ResponseWriter, r *http.Request) {
+		lg := observability.LoggerFromContext(r.Context(), logger)
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
@@ -458,7 +462,7 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 		if idemKey != "" {
 			batchID, created, err = deps.Repo.CreateBatchWithIdempotency(r.Context(), idemKey, len(items))
 			if err != nil {
-				logger.Error("create batch with idempotency failed", "err", err)
+				lg.Error("create batch with idempotency failed", "err", err)
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
 				return
 			}
@@ -467,7 +471,7 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 			if !created {
 				ids, err := deps.Repo.ListNotificationIDsByBatch(r.Context(), batchID)
 				if err != nil {
-					logger.Error("list batch ids failed", "err", err, "batchId", batchID)
+					lg.Error("list batch ids failed", "err", err, "batchId", batchID)
 					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
 					return
 				}
@@ -482,7 +486,7 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 		} else {
 			batchID, err = deps.Repo.CreateBatch(r.Context(), len(items))
 			if err != nil {
-				logger.Error("create batch failed", "err", err)
+				lg.Error("create batch failed", "err", err)
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
 				return
 			}
@@ -490,7 +494,7 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 
 		// Insert notifications (transaction)
 		if err := deps.Repo.CreateNotificationsForBatch(r.Context(), batchID, items); err != nil {
-			logger.Error("create notifications for batch failed", "err", err, "batchId", batchID)
+			lg.Error("create notifications for batch failed", "err", err, "batchId", batchID)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
 			return
 		}
@@ -501,13 +505,13 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 			ids = append(ids, n.ID)
 
 			if err := deps.Enqueuer.Enqueue(r.Context(), n.Channel, n.Priority, n.ID); err != nil {
-				logger.Error("enqueue failed (batch item)", "err", err, "id", n.ID, "batchId", batchID)
+				lg.Error("enqueue failed (batch item)", "err", err, "id", n.ID, "batchId", batchID)
 				// enqueue fail => mark failed to avoid stuck PENDING items
 				_ = deps.Repo.MarkFailed(r.Context(), n.ID)
 				continue
 			}
 			if err := deps.Repo.SetStatusQueued(r.Context(), n.ID); err != nil {
-				logger.Error("set queued failed (batch item)", "err", err, "id", n.ID, "batchId", batchID)
+				lg.Error("set queued failed (batch item)", "err", err, "id", n.ID, "batchId", batchID)
 				// queued update fail => mark failed
 				_ = deps.Repo.MarkFailed(r.Context(), n.ID)
 				continue
@@ -523,6 +527,7 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 
 	// GET /v1/batches/{batchId}
 	mux.HandleFunc("/v1/batches/", func(w http.ResponseWriter, r *http.Request) {
+		lg := observability.LoggerFromContext(r.Context(), logger)
 		if r.Method != http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
@@ -538,7 +543,7 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 
 		summary, err := deps.Repo.GetBatchSummary(r.Context(), batchID)
 		if err != nil {
-			logger.Error("get batch summary failed", "err", err, "batchId", batchID)
+			lg.Error("get batch summary failed", "err", err, "batchId", batchID)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
 			return
 		}
@@ -583,7 +588,7 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 			Limit:   limit,
 		})
 		if err != nil {
-			logger.Error("list batch notifications failed", "err", err, "batchId", batchID)
+			lg.Error("list batch notifications failed", "err", err, "batchId", batchID)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
 			return
 		}
@@ -629,9 +634,9 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 		writeJSON(w, http.StatusOK, resp)
 	})
 
-
 	// GET /metrics (JSON)
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		lg := observability.LoggerFromContext(r.Context(), logger)
 		if r.Method != http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
@@ -650,14 +655,14 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 		// DB metrics
 		sent, failed, err := deps.Repo.CountResultsSince(r.Context(), since)
 		if err != nil {
-			logger.Error("metrics count results failed", "err", err)
+			lg.Error("metrics count results failed", "err", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
 			return
 		}
 
 		avgLatency, err := deps.Repo.AvgLatencySince(r.Context(), since)
 		if err != nil {
-			logger.Error("metrics avg latency failed", "err", err)
+			lg.Error("metrics avg latency failed", "err", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
 			return
 		}
@@ -675,7 +680,7 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 
 				n, err := deps.Redis.LLen(r.Context(), key)
 				if err != nil {
-					logger.Error("metrics llen failed", "err", err, "key", key)
+					lg.Error("metrics llen failed", "err", err, "key", key)
 					continue
 				}
 				queueDepth[fmt.Sprintf("%s_%s", ch, pr)] = n
@@ -701,7 +706,9 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 	})
 
 
-	return mux
+	return observability.CorrelationMiddleware(logger)(
+    	observability.RequestLogMiddleware(logger)(mux),
+	)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
