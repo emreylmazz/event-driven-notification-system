@@ -13,6 +13,9 @@ import (
 	"github.com/Kite1717/event-driven-notification-system/internal/queue"
 	"github.com/Kite1717/event-driven-notification-system/internal/realtime"
 	"github.com/Kite1717/event-driven-notification-system/internal/store"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func publishScheduledUpdate(ctx context.Context, rds *queue.Redis, id string, attemptCount int, next time.Time) {
@@ -55,6 +58,13 @@ func main() {
 	cfg := config.MustLoad()
 	logger := observability.NewLogger(cfg.AppEnv)
 
+	traceShutdown, err := observability.InitTracing(context.Background(), cfg, logger)
+	if err != nil {
+		logger.Error("tracing init failed", "err", err)
+		os.Exit(1)
+	}
+	defer func() { _ = traceShutdown(context.Background()) }()
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -76,7 +86,7 @@ func main() {
 		logger.Error("WEBHOOK_URL is required for worker")
 		os.Exit(1)
 	}
-	prov := provider.NewWebhookClient(cfg.WebhookURL)
+	prov := provider.NewWebhookClientWithLogger(cfg.WebhookURL, logger)
 
 	repo := store.NewNotificationRepo(pg)
 	deq := queue.NewDequeuer(rds)
@@ -121,127 +131,152 @@ func main() {
 					continue
 				}
 
-				publishUpdate(ctx, rds, n)
-
-				logger.Info("claimed notification",
-					"id", n.ID,
-					"channel", n.Channel,
-					"priority", n.Priority,
-					"status", n.Status, // PROCESSING
-					"correlationId", n.CorrelationID,
-					"from", fromKey,
-				)
-
-				limit := rateLimitFor(cfg, n.Channel)
-				allowed, err := rl.AllowPerSecond(ctx, n.Channel, limit)
-				if err != nil {
-					logger.Error("rate limiter error", "err", err, "channel", n.Channel, "id", n.ID)
-					// retry schedule (1s)
-					next := time.Now().UTC().Add(1 * time.Second)
-					_ = repo.ScheduleRetry(ctx, n.ID, n.AttemptCount, next) // leave it without increasing attempt_count.
-					continue
-				}
-				if !allowed {
-					// rate limited => re-queue later (attempt without increasing)
-					next := time.Now().UTC().Add(1 * time.Second)
-					if err := repo.ScheduleRetry(ctx, n.ID, n.AttemptCount, next); err != nil {
-						logger.Error("schedule retry (rate limited) failed", "err", err, "id", n.ID)
+				// Run the processing in its own scope so span.End() always executes per iteration.
+				func() {
+					// Build a parent trace context from the request that created this notification.
+					procCtx := ctx
+					if n != nil && n.TraceParent != nil {
+						procCtx = observability.ExtractContextFromTraceParent(procCtx, *n.TraceParent)
 					}
-					publishScheduledUpdate(ctx, rds, n.ID, n.AttemptCount, next)
-					logger.Info("rate limited, retry scheduled", "id", n.ID, "channel", n.Channel, "retryAt", next.Format(time.RFC3339))
-					continue
-				}
+					procCtx, span := observability.Tracer().Start(
+						procCtx,
+						"worker.process",
+						trace.WithAttributes(
+							attribute.String("notification.id", n.ID),
+							attribute.String("notification.channel", n.Channel),
+							attribute.String("notification.priority", n.Priority),
+							attribute.String("correlation_id", n.CorrelationID),
+							attribute.String("queue.from", fromKey),
+						),
+					)
 
-				attemptNo := n.AttemptCount + 1
+					defer span.End()
 
-				start := time.Now()
-				status, raw, parsed, sendErr := prov.Send(ctx, provider.SendRequest{
-					To:      n.Recipient,
-					Channel: n.Channel,
-					Content: n.Content,
-				})
-				lat := int(time.Since(start).Milliseconds())
-				rawStr := string(raw)
+					publishUpdate(procCtx, rds, n)
 
-				reqPayload := map[string]any{
-					"to":      n.Recipient,
-					"channel": n.Channel,
-					"content": n.Content,
-				}
+					logger.Info("claimed notification",
+						"id", n.ID,
+						"channel", n.Channel,
+						"priority", n.Priority,
+						"status", n.Status, // PROCESSING
+						"correlationId", n.CorrelationID,
+						"from", fromKey,
+					)
 
-				statusPtr := &status
-				bodyPtr := &rawStr
-				latPtr := &lat
-
-				if sendErr != nil {
-					e := sendErr.Error()
-					errPtr := &e
-
-					if err := repo.AddAttempt(ctx, n.ID, attemptNo, reqPayload, statusPtr, bodyPtr, errPtr, latPtr); err != nil {
-						logger.Error("add attempt failed", "err", err, "id", n.ID)
+					limit := rateLimitFor(cfg, n.Channel)
+					allowed, err := rl.AllowPerSecond(procCtx, n.Channel, limit)
+					if err != nil {
+						logger.Error("rate limiter error", "err", err, "channel", n.Channel, "id", n.ID)
+						// retry schedule (1s)
+						next := time.Now().UTC().Add(1 * time.Second)
+						_ = repo.ScheduleRetry(procCtx, n.ID, n.AttemptCount, next) // leave it without increasing attempt_count.
+						span.SetStatus(codes.Error, "rate_limiter_error")
+						return
 					}
-
-					retryable := isRetryable(status, sendErr)
-
-					if attemptNo >= n.MaxAttempts || !retryable {
-						if err := repo.MarkFailedWithAttempt(ctx, n.ID, attemptNo); err != nil {
-							logger.Error("mark failed db error", "err", err, "id", n.ID)
-						} else {
-							publishTerminalUpdate(ctx, rds, n.ID, "FAILED", attemptNo)
+					if !allowed {
+						// rate limited => re-queue later (attempt without increasing)
+						next := time.Now().UTC().Add(1 * time.Second)
+						if err := repo.ScheduleRetry(procCtx, n.ID, n.AttemptCount, next); err != nil {
+							logger.Error("schedule retry (rate limited) failed", "err", err, "id", n.ID)
 						}
-						logger.Error("notification failed",
+						publishScheduledUpdate(procCtx, rds, n.ID, n.AttemptCount, next)
+						logger.Info("rate limited, retry scheduled", "id", n.ID, "channel", n.Channel, "retryAt", next.Format(time.RFC3339))
+						return
+					}
+
+					attemptNo := n.AttemptCount + 1
+
+					start := time.Now()
+					status, raw, parsed, sendErr := prov.Send(procCtx, provider.SendRequest{
+						To:      n.Recipient,
+						Channel: n.Channel,
+						Content: n.Content,
+					})
+					lat := int(time.Since(start).Milliseconds())
+					rawStr := string(raw)
+
+					reqPayload := map[string]any{
+						"to":      n.Recipient,
+						"channel": n.Channel,
+						"content": n.Content,
+					}
+
+					statusPtr := &status
+					bodyPtr := &rawStr
+					latPtr := &lat
+
+					if sendErr != nil {
+						e := sendErr.Error()
+						errPtr := &e
+
+						span.RecordError(sendErr)
+						span.SetStatus(codes.Error, "provider_error")
+
+						if err := repo.AddAttempt(procCtx, n.ID, attemptNo, reqPayload, statusPtr, bodyPtr, errPtr, latPtr); err != nil {
+							logger.Error("add attempt failed", "err", err, "id", n.ID)
+						}
+
+						retryable := isRetryable(status, sendErr)
+
+						if attemptNo >= n.MaxAttempts || !retryable {
+							if err := repo.MarkFailedWithAttempt(procCtx, n.ID, attemptNo); err != nil {
+								logger.Error("mark failed db error", "err", err, "id", n.ID)
+							} else {
+								publishTerminalUpdate(procCtx, rds, n.ID, "FAILED", attemptNo)
+							}
+							logger.Error("notification failed",
+								"id", n.ID,
+								"attempt", attemptNo,
+								"maxAttempts", n.MaxAttempts,
+								"providerStatus", status,
+								"retryable", retryable,
+								"err", sendErr,
+							)
+							return
+						}
+
+						delay := backoffDelay(attemptNo)
+						next := time.Now().UTC().Add(delay)
+
+						if err := repo.ScheduleRetry(procCtx, n.ID, attemptNo, next); err != nil {
+							logger.Error("schedule retry db error", "err", err, "id", n.ID)
+						}
+						publishScheduledUpdate(procCtx, rds, n.ID, attemptNo, next)
+
+						logger.Error("provider send failed, retry scheduled",
 							"id", n.ID,
 							"attempt", attemptNo,
 							"maxAttempts", n.MaxAttempts,
 							"providerStatus", status,
-							"retryable", retryable,
+							"retryAt", next.Format(time.RFC3339),
 							"err", sendErr,
 						)
-						continue
+						return
 					}
 
-					delay := backoffDelay(attemptNo)
-					next := time.Now().UTC().Add(delay)
-
-					if err := repo.ScheduleRetry(ctx, n.ID, attemptNo, next); err != nil {
-						logger.Error("schedule retry db error", "err", err, "id", n.ID)
+					// success
+					providerMsgID := ""
+					if parsed != nil {
+						providerMsgID = parsed.MessageID
 					}
-					publishScheduledUpdate(ctx, rds, n.ID, attemptNo, next)
 
-					logger.Error("provider send failed, retry scheduled",
+					if err := repo.AddAttempt(procCtx, n.ID, attemptNo, reqPayload, statusPtr, bodyPtr, nil, latPtr); err != nil {
+						logger.Error("add attempt failed", "err", err, "id", n.ID)
+					}
+					if err := repo.MarkSentWithAttempt(procCtx, n.ID, attemptNo, providerMsgID); err != nil {
+						logger.Error("mark sent db error", "err", err, "id", n.ID)
+					} else {
+						publishTerminalUpdate(procCtx, rds, n.ID, "SENT", attemptNo)
+					}
+
+					logger.Info("notification sent",
 						"id", n.ID,
 						"attempt", attemptNo,
-						"maxAttempts", n.MaxAttempts,
+						"providerMessageId", providerMsgID,
 						"providerStatus", status,
-						"retryAt", next.Format(time.RFC3339),
-						"err", sendErr,
+						"latencyMs", lat,
 					)
-					continue
-				}
-
-				// success
-				providerMsgID := ""
-				if parsed != nil {
-					providerMsgID = parsed.MessageID
-				}
-
-				if err := repo.AddAttempt(ctx, n.ID, attemptNo, reqPayload, statusPtr, bodyPtr, nil, latPtr); err != nil {
-					logger.Error("add attempt failed", "err", err, "id", n.ID)
-				}
-				if err := repo.MarkSentWithAttempt(ctx, n.ID, attemptNo, providerMsgID); err != nil {
-					logger.Error("mark sent db error", "err", err, "id", n.ID)
-				} else {
-					publishTerminalUpdate(ctx, rds, n.ID, "SENT", attemptNo)
-				}
-
-				logger.Info("notification sent",
-					"id", n.ID,
-					"attempt", attemptNo,
-					"providerMessageId", providerMsgID,
-					"providerStatus", status,
-					"latencyMs", lat,
-				)
-
+				}()
 			}
 		}()
 	}

@@ -6,6 +6,9 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type statusWriter struct {
@@ -39,6 +42,10 @@ func CorrelationMiddleware(base *Logger) func(http.Handler) http.Handler {
 			w.Header().Set(CorrelationHeader, cid)
 
 			ctx := WithCorrelationID(r.Context(), cid)
+			// If an OpenTelemetry span exists (otelhttp), enrich it with correlationId.
+			if span := trace.SpanFromContext(ctx); span != nil {
+				span.SetAttributes(attribute.String("correlation_id", cid))
+			}
 			ctx = WithLogger(ctx, base.With(
 				"correlationId", cid,
 				"method", r.Method,

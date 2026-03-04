@@ -236,6 +236,9 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 				Priority:  req.Priority,
 				Status:    "PENDING",
 			}
+			if tp := observability.TraceParentFromContext(r.Context()); tp != "" {
+				n.TraceParent = &tp
+			}
 
 			var scheduledPtr *time.Time
 			if strings.TrimSpace(req.ScheduledAt) != "" {
@@ -490,6 +493,10 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 
 		// Normalize + validate each item
 		items := make([]*store.Notification, 0, len(req.Notifications))
+		var batchTraceParent *string
+		if tp := observability.TraceParentFromContext(r.Context()); tp != "" {
+			batchTraceParent = &tp
+		}
 		for i := range req.Notifications {
 			nreq := req.Notifications[i]
 			nreq.Channel = strings.ToUpper(strings.TrimSpace(nreq.Channel))
@@ -508,11 +515,12 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 			}
 
 			items = append(items, &store.Notification{
-				Recipient: nreq.Recipient,
-				Channel:   nreq.Channel,
-				Content:   nreq.Content,
-				Priority:  nreq.Priority,
-				Status:    "PENDING",
+				Recipient:   nreq.Recipient,
+				Channel:     nreq.Channel,
+				Content:     nreq.Content,
+				Priority:    nreq.Priority,
+				Status:      "PENDING",
+				TraceParent: batchTraceParent,
 			})
 		}
 

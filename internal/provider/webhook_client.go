@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Kite1717/event-driven-notification-system/internal/observability"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
 type WebhookClient struct {
@@ -36,7 +37,8 @@ func NewWebhookClientWithLogger(baseURL string, logger *observability.Logger) *W
 	return &WebhookClient{
 		baseURL: baseURL,
 		httpc: &http.Client{
-			Timeout: 5 * time.Second,
+			Timeout:   5 * time.Second,
+			Transport: otelhttp.NewTransport(http.DefaultTransport),
 		},
 		logger: lg.With("component", "webhook_client"),
 	}

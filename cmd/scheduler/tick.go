@@ -4,9 +4,12 @@ import (
 	"context"
 	"time"
 
-	"github.com/Kite1717/event-driven-notification-system/internal/realtime"
+	"github.com/Kite1717/event-driven-notification-system/internal/observability"
 	"github.com/Kite1717/event-driven-notification-system/internal/queue"
+	"github.com/Kite1717/event-driven-notification-system/internal/realtime"
 	"github.com/Kite1717/event-driven-notification-system/internal/store"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type schedulerRepo interface {
@@ -26,6 +29,15 @@ type schedulerEnqueuer interface {
 }
 
 func runSchedulerTick(ctx context.Context, repo schedulerRepo, enq schedulerEnqueuer, stuckAfter time.Duration, rds *queue.Redis) error {
+	ctx, span := observability.Tracer().Start(
+		ctx,
+		"scheduler.tick",
+		trace.WithAttributes(
+			attribute.Int64("stuck_after_ms", stuckAfter.Milliseconds()),
+		),
+	)
+	defer span.End()
+
 	// 1) Re-enqueue due retries
 	items, err := repo.ListDueRetries(ctx, 50)
 	if err == nil {

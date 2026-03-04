@@ -14,6 +14,7 @@ import (
 	"github.com/Kite1717/event-driven-notification-system/internal/queue"
 	"github.com/Kite1717/event-driven-notification-system/internal/realtime"
 	"github.com/Kite1717/event-driven-notification-system/internal/store"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
 func main() {
@@ -21,6 +22,13 @@ func main() {
 	logger := observability.NewLogger(cfg.AppEnv)
 
 	ctx := context.Background()
+
+	traceShutdown, err := observability.InitTracing(ctx, cfg, logger)
+	if err != nil {
+		logger.Error("tracing init failed", "err", err)
+		os.Exit(1)
+	}
+	defer func() { _ = traceShutdown(context.Background()) }()
 
 	pg, err := store.NewPostgres(ctx, cfg.Database)
 	if err != nil {
@@ -59,7 +67,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              cfg.APIAddr,
-		Handler:           httpapi.NewRouter(cfg, logger, deps),
+		Handler:           otelhttp.NewHandler(httpapi.NewRouter(cfg, logger, deps), "http"),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

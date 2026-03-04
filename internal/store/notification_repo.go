@@ -18,6 +18,7 @@ type Notification struct {
 	Priority      string
 	Status        string
 	CorrelationID string
+	TraceParent   *string
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
 	AttemptCount  int
@@ -91,12 +92,12 @@ func itoa(n int) string {
 
 func (r *NotificationRepo) Create(ctx context.Context, n *Notification) error {
 	const q = `
-INSERT INTO notifications (recipient, channel, content, priority, status)
-VALUES ($1, $2, $3, $4, $5)
-RETURNING id, status, correlation_id, attempt_count, max_attempts, created_at, updated_at;
+INSERT INTO notifications (recipient, channel, content, priority, status, trace_parent)
+VALUES ($1, $2, $3, $4, $5, $6)
+RETURNING id, status, correlation_id, trace_parent, attempt_count, max_attempts, created_at, updated_at;
 `
-	row := r.pg.Pool.QueryRow(ctx, q, n.Recipient, n.Channel, n.Content, n.Priority, n.Status)
-	return row.Scan(&n.ID, &n.Status, &n.CorrelationID, &n.AttemptCount, &n.MaxAttempts, &n.CreatedAt, &n.UpdatedAt)
+	row := r.pg.Pool.QueryRow(ctx, q, n.Recipient, n.Channel, n.Content, n.Priority, n.Status, n.TraceParent)
+	return row.Scan(&n.ID, &n.Status, &n.CorrelationID, &n.TraceParent, &n.AttemptCount, &n.MaxAttempts, &n.CreatedAt, &n.UpdatedAt)
 }
 
 func (r *NotificationRepo) SetStatusQueued(ctx context.Context, id string) error {
@@ -107,7 +108,7 @@ func (r *NotificationRepo) SetStatusQueued(ctx context.Context, id string) error
 
 func (r *NotificationRepo) GetByID(ctx context.Context, id string) (*Notification, error) {
 	const q = `
-SELECT id, recipient, channel, content, priority, status, correlation_id, attempt_count, max_attempts, created_at, updated_at
+SELECT id, recipient, channel, content, priority, status, correlation_id, trace_parent, attempt_count, max_attempts, created_at, updated_at
 FROM notifications
 WHERE id=$1;
 `
@@ -120,6 +121,7 @@ WHERE id=$1;
 		&n.Priority,
 		&n.Status,
 		&n.CorrelationID,
+		&n.TraceParent,
 		&n.AttemptCount,
 		&n.MaxAttempts,
 		&n.CreatedAt,
@@ -136,13 +138,13 @@ WHERE id=$1;
 
 func (r *NotificationRepo) GetByIdempotencyKey(ctx context.Context, key string) (*Notification, error) {
 	const q = `
-SELECT id, recipient, channel, content, priority, status, correlation_id, created_at, updated_at
+SELECT id, recipient, channel, content, priority, status, correlation_id, trace_parent, created_at, updated_at
 FROM notifications
 WHERE idempotency_key = $1;
 `
 	var n Notification
 	err := r.pg.Pool.QueryRow(ctx, q, key).Scan(
-		&n.ID, &n.Recipient, &n.Channel, &n.Content, &n.Priority, &n.Status, &n.CorrelationID, &n.CreatedAt, &n.UpdatedAt,
+		&n.ID, &n.Recipient, &n.Channel, &n.Content, &n.Priority, &n.Status, &n.CorrelationID, &n.TraceParent, &n.CreatedAt, &n.UpdatedAt,
 	)
 	if err != nil {
 		if err == pgx.ErrNoRows {
@@ -157,13 +159,13 @@ WHERE idempotency_key = $1;
 // Returns (created=true) when a new row was inserted, otherwise created=false and returns existing row.
 func (r *NotificationRepo) CreateWithIdempotency(ctx context.Context, key string, n *Notification) (created bool, err error) {
 	const q = `
-INSERT INTO notifications (recipient, channel, content, priority, status, idempotency_key)
-VALUES ($1, $2, $3, $4, $5, $6)
+INSERT INTO notifications (recipient, channel, content, priority, status, idempotency_key, trace_parent)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
 ON CONFLICT (idempotency_key) DO NOTHING
-RETURNING id, status, correlation_id, created_at, updated_at;
+RETURNING id, status, correlation_id, trace_parent, created_at, updated_at;
 `
-	row := r.pg.Pool.QueryRow(ctx, q, n.Recipient, n.Channel, n.Content, n.Priority, n.Status, key)
-	scanErr := row.Scan(&n.ID, &n.Status, &n.CorrelationID, &n.CreatedAt, &n.UpdatedAt)
+	row := r.pg.Pool.QueryRow(ctx, q, n.Recipient, n.Channel, n.Content, n.Priority, n.Status, key, n.TraceParent)
+	scanErr := row.Scan(&n.ID, &n.Status, &n.CorrelationID, &n.TraceParent, &n.CreatedAt, &n.UpdatedAt)
 	if scanErr == nil {
 		return true, nil
 	}
@@ -188,7 +190,7 @@ func (r *NotificationRepo) ClaimForProcessing(ctx context.Context, id string) (*
 UPDATE notifications
 SET status='PROCESSING'
 WHERE id=$1 AND status IN ('QUEUED','PENDING')
-RETURNING id, recipient, channel, content, priority, status, correlation_id, attempt_count, max_attempts, created_at, updated_at;
+RETURNING id, recipient, channel, content, priority, status, correlation_id, trace_parent, attempt_count, max_attempts, created_at, updated_at;
 `
 	var n Notification
 	err := r.pg.Pool.QueryRow(ctx, q, id).Scan(
@@ -199,6 +201,7 @@ RETURNING id, recipient, channel, content, priority, status, correlation_id, att
 		&n.Priority,
 		&n.Status,
 		&n.CorrelationID,
+		&n.TraceParent,
 		&n.AttemptCount,
 		&n.MaxAttempts,
 		&n.CreatedAt,
@@ -560,13 +563,13 @@ func (r *NotificationRepo) CreateNotificationsForBatch(ctx context.Context, batc
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	const q = `
-INSERT INTO notifications (batch_id, recipient, channel, content, priority, status)
-VALUES ($1, $2, $3, $4, $5, $6)
-RETURNING id, status, correlation_id, attempt_count, max_attempts, created_at, updated_at;
+INSERT INTO notifications (batch_id, recipient, channel, content, priority, status, trace_parent)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+RETURNING id, status, correlation_id, trace_parent, attempt_count, max_attempts, created_at, updated_at;
 `
 	for _, n := range items {
-		if err := tx.QueryRow(ctx, q, batchID, n.Recipient, n.Channel, n.Content, n.Priority, n.Status).
-			Scan(&n.ID, &n.Status, &n.CorrelationID, &n.AttemptCount, &n.MaxAttempts, &n.CreatedAt, &n.UpdatedAt); err != nil {
+		if err := tx.QueryRow(ctx, q, batchID, n.Recipient, n.Channel, n.Content, n.Priority, n.Status, n.TraceParent).
+			Scan(&n.ID, &n.Status, &n.CorrelationID, &n.TraceParent, &n.AttemptCount, &n.MaxAttempts, &n.CreatedAt, &n.UpdatedAt); err != nil {
 			return err
 		}
 	}

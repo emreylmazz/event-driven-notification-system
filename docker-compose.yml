@@ -1,4 +1,15 @@
 services:
+  jaeger:
+    image: jaegertracing/all-in-one:1.64.0
+    container_name: notify-jaeger
+    ports:
+      - "16686:16686" # UI
+      - "4318:4318"   # OTLP HTTP
+      - "4317:4317"   # OTLP gRPC
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    restart: unless-stopped
+
   postgres:
     image: postgres:16-alpine
     container_name: notify-postgres
@@ -74,7 +85,11 @@ services:
       - .env.docker
     ports:
       - "8080:8080"
+    environment:
+      OTEL_SERVICE_NAME: notify-api
     depends_on:
+      jaeger:
+        condition: service_started
       postgres:
         condition: service_healthy
       redis:
@@ -91,7 +106,11 @@ services:
     container_name: notify-worker
     env_file:
       - .env.docker
+    environment:
+      OTEL_SERVICE_NAME: notify-worker
     depends_on:
+      jaeger:
+        condition: service_started
       postgres:
         condition: service_healthy
       redis:
@@ -108,7 +127,11 @@ services:
     container_name: notify-scheduler
     env_file:
       - .env.docker
+    environment:
+      OTEL_SERVICE_NAME: notify-scheduler
     depends_on:
+      jaeger:
+        condition: service_started
       postgres:
         condition: service_healthy
       redis:

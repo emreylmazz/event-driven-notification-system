@@ -17,6 +17,13 @@ func main() {
 	cfg := config.MustLoad()
 	logger := observability.NewLogger(cfg.AppEnv)
 
+	traceShutdown, err := observability.InitTracing(context.Background(), cfg, logger)
+	if err != nil {
+		logger.Error("tracing init failed", "err", err)
+		os.Exit(1)
+	}
+	defer func() { _ = traceShutdown(context.Background()) }()
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
