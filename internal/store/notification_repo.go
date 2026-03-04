@@ -23,6 +23,14 @@ type Notification struct {
 	MaxAttempts  int
 }
 
+type Attempt struct {
+	AttemptNo     int
+	ResponseStatus *int
+	Error         *string
+	LatencyMs     *int
+	CreatedAt     time.Time
+}
+
 type NotificationRepo struct {
 	pg *Postgres
 }
@@ -300,3 +308,26 @@ WHERE id=$1 AND status='PROCESSING';
 	return err
 }
 
+func (r *NotificationRepo) ListAttempts(ctx context.Context, notificationID string) ([]Attempt, error) {
+	const q = `
+SELECT attempt_no, response_status, error, latency_ms, created_at
+FROM notification_attempts
+WHERE notification_id=$1
+ORDER BY attempt_no ASC;
+`
+	rows, err := r.pg.Pool.Query(ctx, q, notificationID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Attempt
+	for rows.Next() {
+		var a Attempt
+		if err := rows.Scan(&a.AttemptNo, &a.ResponseStatus, &a.Error, &a.LatencyMs, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
