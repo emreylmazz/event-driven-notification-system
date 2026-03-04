@@ -1,6 +1,6 @@
 APP?=notify-system
 
-.PHONY: test run-api run-worker run-scheduler tidy deps-up deps-down deps-logs
+.PHONY: test run-api run-worker run-scheduler tidy deps-up deps-down deps-logs migrate-up migrate-down
 
 test:
 	go test ./...
@@ -25,3 +25,9 @@ deps-down:
 
 deps-logs:
 	docker-compose logs -f
+
+migrate-up:
+	go run ./cmd/migrate -direction=up
+
+migrate-down:
+	go run ./cmd/migrate -direction=down
