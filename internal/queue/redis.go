@@ -33,3 +33,7 @@ func (r *Redis) Ping(ctx context.Context) error {
 func (r *Redis) Close() error {
 	return r.Client.Close()
 }
+
+func (r *Redis) LLen(ctx context.Context, key string) (int64, error) {
+	return r.Client.LLen(ctx, key).Result()
+}

@@ -69,6 +69,12 @@ type DueScheduledNotification struct {
 	Priority string
 }
 
+type MetricsWindow struct {
+	Sent   int
+	Failed int
+	AvgLatencyMs int
+}
+
 type NotificationRepo struct {
 	pg *Postgres
 }
@@ -770,3 +776,30 @@ RETURNING n.id, n.channel, n.priority;
 	}
 	return out, rows.Err()
 }
+
+func (r *NotificationRepo) CountResultsSince(ctx context.Context, since time.Time) (sent int, failed int, err error) {
+	const q = `
+SELECT
+  COALESCE(SUM(CASE WHEN status='SENT' THEN 1 ELSE 0 END),0)::int AS sent,
+  COALESCE(SUM(CASE WHEN status='FAILED' THEN 1 ELSE 0 END),0)::int AS failed
+FROM notifications
+WHERE updated_at >= $1;
+`
+	if err := r.pg.Pool.QueryRow(ctx, q, since).Scan(&sent, &failed); err != nil {
+		return 0, 0, err
+	}
+	return sent, failed, nil
+}
+
+func (r *NotificationRepo) AvgLatencySince(ctx context.Context, since time.Time) (avgMs int, err error) {
+	const q = `
+SELECT COALESCE(AVG(latency_ms),0)::int
+FROM notification_attempts
+WHERE created_at >= $1 AND latency_ms IS NOT NULL;
+`
+	if err := r.pg.Pool.QueryRow(ctx, q, since).Scan(&avgMs); err != nil {
+		return 0, err
+	}
+	return avgMs, nil
+}
+

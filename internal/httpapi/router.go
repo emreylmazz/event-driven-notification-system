@@ -629,6 +629,78 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 		writeJSON(w, http.StatusOK, resp)
 	})
 
+
+	// GET /metrics (JSON)
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+
+		q := r.URL.Query()
+		windowSeconds := atoiDefault(q.Get("windowSeconds"), 300)
+		if windowSeconds < 30 {
+			windowSeconds = 30
+		}
+		if windowSeconds > 3600 {
+			windowSeconds = 3600
+		}
+		since := time.Now().UTC().Add(-time.Duration(windowSeconds) * time.Second)
+
+		// DB metrics
+		sent, failed, err := deps.Repo.CountResultsSince(r.Context(), since)
+		if err != nil {
+			logger.Error("metrics count results failed", "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
+			return
+		}
+
+		avgLatency, err := deps.Repo.AvgLatencySince(r.Context(), since)
+		if err != nil {
+			logger.Error("metrics avg latency failed", "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
+			return
+		}
+
+		// Queue depth (keys: 3 channels x 3 priorities)
+		channels := []string{"EMAIL", "SMS", "PUSH"}
+		priorities := []string{"HIGH", "NORMAL", "LOW"}
+
+		queueDepth := map[string]any{}
+		totalDepth := int64(0)
+
+		for _, ch := range channels {
+			for _, pr := range priorities {
+				key := fmt.Sprintf("q:%s:%s", strings.ToLower(ch), strings.ToLower(pr))
+
+				n, err := deps.Redis.LLen(r.Context(), key)
+				if err != nil {
+					logger.Error("metrics llen failed", "err", err, "key", key)
+					continue
+				}
+				queueDepth[fmt.Sprintf("%s_%s", ch, pr)] = n
+				totalDepth += n
+			}
+		}
+
+		writeJSON(w, http.StatusOK, map[string]any{
+			"windowSeconds": windowSeconds,
+			"since":         since.Format(time.RFC3339),
+			"results": map[string]any{
+				"sent":   sent,
+				"failed": failed,
+			},
+			"attempts": map[string]any{
+				"avgLatencyMs": avgLatency,
+			},
+			"queues": map[string]any{
+				"totalDepth": totalDepth,
+				"depth":      queueDepth,
+			},
+		})
+	})
+
+
 	return mux
 }
 
