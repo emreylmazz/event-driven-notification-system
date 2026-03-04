@@ -211,3 +211,40 @@ WHERE id=$1;
 	_, err := r.pg.Pool.Exec(ctx, q, id, attemptCount, nextRetryAt)
 	return err
 }
+
+func (r *NotificationRepo) ListDueRetries(ctx context.Context, limit int) ([]Notification, error) {
+	const q = `
+SELECT id, channel, priority
+FROM notifications
+WHERE status='PENDING'
+  AND next_retry_at IS NOT NULL
+  AND next_retry_at <= NOW()
+ORDER BY next_retry_at ASC
+LIMIT $1;
+`
+	rows, err := r.pg.Pool.Query(ctx, q, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Notification
+	for rows.Next() {
+		var n Notification
+		if err := rows.Scan(&n.ID, &n.Channel, &n.Priority); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+func (r *NotificationRepo) MarkQueuedAfterRetry(ctx context.Context, id string) error {
+	const q = `
+UPDATE notifications
+SET status='QUEUED', next_retry_at=NULL
+WHERE id=$1;
+`
+	_, err := r.pg.Pool.Exec(ctx, q, id)
+	return err
+}
