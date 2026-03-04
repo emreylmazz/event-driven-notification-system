@@ -4,16 +4,20 @@ import (
 	"database/sql"
 	"flag"
 	"fmt"
-	"log"
 	"os"
 
+	"github.com/Kite1717/event-driven-notification-system/internal/observability"
+
 	_ "github.com/lib/pq"
+
 	"github.com/golang-migrate/migrate/v4"
 	"github.com/golang-migrate/migrate/v4/database/postgres"
-	"github.com/golang-migrate/migrate/v4/source/file"
+	_ "github.com/golang-migrate/migrate/v4/source/file"
 )
 
 func main() {
+	lg := observability.NewLogger("local").With("cmd", "migrate")
+
 	var direction string
 	flag.StringVar(&direction, "direction", "up", "up or down")
 	flag.Parse()
@@ -25,25 +29,26 @@ func main() {
 
 	db, err := sql.Open("postgres", dsn)
 	if err != nil {
-		log.Fatalf("db open: %v", err)
+		lg.Error("db open failed", "err", err)
+		os.Exit(1)
 	}
-	defer db.Close()
+
+	defer func() {
+		if err := db.Close(); err != nil {
+			lg.Error("db close failed", "err", err)
+		}
+	}()
 
 	if err := db.Ping(); err != nil {
-		log.Fatalf("db ping: %v", err)
+		lg.Error("db ping failed", "err", err)
+		os.Exit(1)
 	}
 
 	driver, err := postgres.WithInstance(db, &postgres.Config{})
 	if err != nil {
-		log.Fatalf("postgres driver: %v", err)
+		lg.Error("postgres driver init failed", "err", err)
+		os.Exit(1)
 	}
-
-	// Source: local folder migrations/
-	src, err := (&file.File{}).Open("file://migrations")
-	if err != nil {
-		log.Fatalf("open migrations: %v", err)
-	}
-	_ = src // migrate.NewWithSourceInstance handles it via URL too, but keeping explicit is ok.
 
 	m, err := migrate.NewWithDatabaseInstance(
 		"file://migrations",
@@ -51,7 +56,8 @@ func main() {
 		driver,
 	)
 	if err != nil {
-		log.Fatalf("migrate init: %v", err)
+		lg.Error("migrate init failed", "err", err)
+		os.Exit(1)
 	}
 
 	switch direction {
@@ -60,12 +66,15 @@ func main() {
 	case "down":
 		err = m.Steps(-1)
 	default:
-		log.Fatalf("unknown direction: %s", direction)
+		lg.Error("unknown direction", "direction", direction)
+		os.Exit(1)
 	}
 
 	if err != nil && err != migrate.ErrNoChange {
-		log.Fatalf("migrate %s: %v", direction, err)
+		lg.Error("migrate failed", "direction", direction, "err", err)
+		os.Exit(1)
 	}
 
+	lg.Info("migrate ok", "direction", direction)
 	fmt.Printf("migrate %s: ok\n", direction)
 }

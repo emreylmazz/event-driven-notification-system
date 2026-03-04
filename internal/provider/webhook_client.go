@@ -7,20 +7,38 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
+
+	"github.com/Kite1717/event-driven-notification-system/internal/observability"
 )
 
 type WebhookClient struct {
 	baseURL string
 	httpc   *http.Client
+	logger  *observability.Logger
 }
 
+// NewWebhookClient keeps backward-compat (default logger).
 func NewWebhookClient(baseURL string) *WebhookClient {
+	return NewWebhookClientWithLogger(baseURL, observability.NewLogger("local"))
+}
+
+// NewWebhookClientWithLogger allows structured logging and correlation-friendly logs.
+func NewWebhookClientWithLogger(baseURL string, logger *observability.Logger) *WebhookClient {
+	baseURL = strings.TrimSpace(baseURL)
+
+	lg := logger
+	if lg == nil {
+		lg = observability.NewLogger("local")
+	}
+
 	return &WebhookClient{
 		baseURL: baseURL,
 		httpc: &http.Client{
 			Timeout: 5 * time.Second,
 		},
+		logger: lg.With("component", "webhook_client"),
 	}
 }
 
@@ -37,7 +55,10 @@ type SendResponse struct {
 }
 
 func (c *WebhookClient) Send(ctx context.Context, req SendRequest) (int, []byte, *SendResponse, error) {
-	body, _ := json.Marshal(req)
+	body, err := json.Marshal(req)
+	if err != nil {
+		return 0, nil, nil, err
+	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL, bytes.NewReader(body))
 	if err != nil {
@@ -45,13 +66,32 @@ func (c *WebhookClient) Send(ctx context.Context, req SendRequest) (int, []byte,
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
+	start := time.Now()
 	resp, err := c.httpc.Do(httpReq)
 	if err != nil {
 		return 0, nil, nil, err
 	}
-	defer resp.Body.Close()
 
-	raw, _ := io.ReadAll(resp.Body)
+	// Use request-scoped logger if present (correlation id etc.)
+	lg := observability.LoggerFromContext(ctx, c.logger)
+
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			lg.Error("webhook response body close failed", "err", err)
+		}
+	}()
+
+	raw, readErr := io.ReadAll(resp.Body)
+	if readErr != nil {
+		// Still return status to help caller decide retry/mark failed
+		lg.Error("webhook response read failed", "err", readErr, "status", resp.StatusCode)
+		return resp.StatusCode, nil, nil, readErr
+	}
+
+	lg.Info("webhook response",
+		"status", resp.StatusCode,
+		"durationMs", time.Since(start).Milliseconds(),
+	)
 
 	// success expected: 202 with json {messageId,status,timestamp}
 	if resp.StatusCode == http.StatusAccepted {
