@@ -109,3 +109,25 @@ RETURNING id, status, correlation_id, created_at, updated_at;
 	*n = *existing
 	return false, nil
 }
+
+func (r *NotificationRepo) ClaimForProcessing(ctx context.Context, id string) (*Notification, bool, error) {
+	// Only move to PROCESSING if currently QUEUED
+	const q = `
+UPDATE notifications
+SET status='PROCESSING'
+WHERE id=$1 AND status IN ('QUEUED','PENDING')
+RETURNING id, recipient, channel, content, priority, status, correlation_id, created_at, updated_at;
+`
+	var n Notification
+	err := r.pg.Pool.QueryRow(ctx, q, id).Scan(
+		&n.ID, &n.Recipient, &n.Channel, &n.Content, &n.Priority, &n.Status, &n.CorrelationID, &n.CreatedAt, &n.UpdatedAt,
+	)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			// Not claimed (maybe already processing/sent/canceled)
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return &n, true, nil
+}

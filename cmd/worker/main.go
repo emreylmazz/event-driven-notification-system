@@ -42,11 +42,11 @@ func main() {
 	// channels we support
 	channels := []string{"SMS", "EMAIL", "PUSH"}
 
-	// Simple loop: round-robin channels, each Dequeue blocks; so we run one goroutine per channel.
 	for _, ch := range channels {
 		channel := ch
 		go func() {
 			logger.Info("worker channel loop started", "channel", channel)
+
 			for {
 				select {
 				case <-ctx.Done():
@@ -57,7 +57,6 @@ func main() {
 
 				id, fromKey, err := deq.Dequeue(ctx, channel)
 				if err != nil {
-					// context canceled => normal shutdown
 					if ctx.Err() != nil {
 						return
 					}
@@ -66,21 +65,23 @@ func main() {
 					continue
 				}
 
-				n, err := repo.GetByID(ctx, id)
+				// claim + set PROCESSING atomically
+				n, claimed, err := repo.ClaimForProcessing(ctx, id)
 				if err != nil {
-					logger.Error("db read failed", "err", err, "id", id, "from", fromKey)
+					logger.Error("claim failed", "err", err, "id", id, "from", fromKey)
 					continue
 				}
-				if n == nil {
-					logger.Error("notification not found (dropping)", "id", id, "from", fromKey)
+				if !claimed {
+					// already processed / canceled / another worker claimed it
+					logger.Info("not claimed (skipping)", "id", id, "from", fromKey, "channel", channel)
 					continue
 				}
 
-				logger.Info("dequeued notification",
+				logger.Info("claimed notification",
 					"id", n.ID,
 					"channel", n.Channel,
 					"priority", n.Priority,
-					"status", n.Status,
+					"status", n.Status, // PROCESSING
 					"correlationId", n.CorrelationID,
 					"from", fromKey,
 				)
