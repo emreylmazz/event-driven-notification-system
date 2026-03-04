@@ -3,6 +3,7 @@ package httpapi
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Kite1717/event-driven-notification-system/internal/config"
@@ -18,12 +19,20 @@ type healthResponse struct {
 	Time   string `json:"time"`
 }
 
-func NewRouter(cfg config.Config, logger *observability.Logger, pg *store.Postgres, rds *queue.Redis) http.Handler {
+type RouterDeps struct {
+	PG       *store.Postgres
+	Redis    *queue.Redis
+	Repo     *store.NotificationRepo
+	Enqueuer *queue.Enqueuer
+}
+
+func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps) http.Handler {
 	mux := http.NewServeMux()
 
+	// healthz
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		dbErr := pg.Ping(r.Context())
-		rdErr := rds.Ping(r.Context())
+		dbErr := deps.PG.Ping(r.Context())
+		rdErr := deps.Redis.Ping(r.Context())
 
 		resp := healthResponse{
 			Status: "ok",
@@ -46,10 +55,76 @@ func NewRouter(cfg config.Config, logger *observability.Logger, pg *store.Postgr
 			}
 		}
 
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(code)
-		_ = json.NewEncoder(w).Encode(resp)
+		writeJSON(w, code, resp)
+	})
+
+	// POST /v1/notifications
+	mux.HandleFunc("/v1/notifications", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+
+		var req CreateNotificationRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+			return
+		}
+
+		// normalize defaults
+		req.Channel = strings.ToUpper(strings.TrimSpace(req.Channel))
+		req.Priority = strings.ToUpper(strings.TrimSpace(req.Priority))
+		if req.Priority == "" {
+			req.Priority = "NORMAL"
+		}
+
+		if err := validateCreate(req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+
+		n := &store.Notification{
+			Recipient: req.Recipient,
+			Channel:   req.Channel,
+			Content:   req.Content,
+			Priority:  req.Priority,
+			Status:    "PENDING",
+		}
+
+		if err := deps.Repo.Create(r.Context(), n); err != nil {
+			logger.Error("create notification db failed", "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
+			return
+		}
+
+		// enqueue
+		if err := deps.Enqueuer.Enqueue(r.Context(), n.Channel, n.Priority, n.ID); err != nil {
+			logger.Error("enqueue failed", "err", err, "id", n.ID)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "enqueue_error"})
+			return
+		}
+
+		// mark queued
+		if err := deps.Repo.SetStatusQueued(r.Context(), n.ID); err != nil {
+			logger.Error("set queued failed", "err", err, "id", n.ID)
+			// enqueue oldu; status update fail -> 500
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
+			return
+		}
+
+		resp := CreateNotificationResponse{
+			ID:            n.ID,
+			Status:        "QUEUED",
+			CorrelationID: n.CorrelationID,
+		}
+		writeJSON(w, http.StatusCreated, resp)
 	})
 
 	return mux
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
 }

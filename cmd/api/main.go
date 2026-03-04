@@ -35,11 +35,22 @@ func main() {
 	}
 	defer func() { _ = rds.Close() }()
 
+	// deps
+	repo := store.NewNotificationRepo(pg)
+	enq := queue.NewEnqueuer(rds)
+
+	deps := httpapi.RouterDeps{
+		PG:       pg,
+		Redis:    rds,
+		Repo:     repo,
+		Enqueuer: enq,
+	}
+
 	logger.Info("api starting", "addr", cfg.APIAddr, "env", cfg.AppEnv)
 
 	srv := &http.Server{
 		Addr:              cfg.APIAddr,
-		Handler:           httpapi.NewRouter(cfg, logger, pg, rds),
+		Handler:           httpapi.NewRouter(cfg, logger, deps),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
