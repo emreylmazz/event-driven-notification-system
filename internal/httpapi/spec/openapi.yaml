@@ -1,0 +1,633 @@
+openapi: 3.0.3
+info:
+  title: Event Driven Notification System API
+  version: "0.1.0"
+  description: |
+    Async notification system with priorities, retries, batch ingestion, scheduling, metrics, and idempotency.
+servers:
+  - url: http://localhost:8080
+
+tags:
+  - name: Health
+  - name: Notifications
+  - name: Batches
+  - name: Observability
+
+paths:
+  /openapi.yaml:
+    get:
+      tags: [Observability]
+      summary: Download OpenAPI specification (YAML)
+      parameters:
+        - $ref: "#/components/parameters/CorrelationHeader"
+      responses:
+        "200":
+          description: OK
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/yaml:
+              schema:
+                type: string
+
+  /docs:
+    get:
+      tags: [Observability]
+      summary: API documentation (Redoc)
+      parameters:
+        - $ref: "#/components/parameters/CorrelationHeader"
+      responses:
+        "200":
+          description: OK
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            text/html:
+              schema:
+                type: string
+
+  /healthz:
+    get:
+      tags: [Health]
+      summary: Health check (DB + Redis)
+      parameters:
+        - $ref: "#/components/parameters/CorrelationHeader"
+      responses:
+        "200":
+          description: OK
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+        "503":
+          description: Degraded
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  /metrics:
+    get:
+      tags: [Observability]
+      summary: Metrics (JSON)
+      parameters:
+        - $ref: "#/components/parameters/CorrelationHeader"
+        - in: query
+          name: windowSeconds
+          schema:
+            type: integer
+            minimum: 30
+            maximum: 3600
+            default: 300
+          description: Lookback window for DB metrics.
+      responses:
+        "200":
+          description: OK
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MetricsResponse"
+
+  /v1/notifications:
+    get:
+      tags: [Notifications]
+      summary: List notifications with filters + pagination
+      parameters:
+        - $ref: "#/components/parameters/CorrelationHeader"
+        - in: query
+          name: status
+          schema:
+            $ref: "#/components/schemas/NotificationStatus"
+          description: Filter by status.
+        - in: query
+          name: channel
+          schema:
+            $ref: "#/components/schemas/Channel"
+          description: Filter by channel.
+        - in: query
+          name: from
+          schema:
+            type: string
+          description: RFC3339 or YYYY-MM-DD (UTC). Inclusive.
+        - in: query
+          name: to
+          schema:
+            type: string
+          description: RFC3339 or YYYY-MM-DD (UTC). Inclusive.
+        - in: query
+          name: page
+          schema:
+            type: integer
+            default: 1
+            minimum: 1
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            default: 20
+            minimum: 1
+            maximum: 200
+      responses:
+        "200":
+          description: OK
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ListNotificationsResponse"
+        "400":
+          description: Bad Request
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+    post:
+      tags: [Notifications]
+      summary: Create a notification (async)
+      parameters:
+        - $ref: "#/components/parameters/CorrelationHeader"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateNotificationRequest"
+      responses:
+        "201":
+          description: Created
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateNotificationResponse"
+        "200":
+          description: OK (idempotency hit, already existed)
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateNotificationResponse"
+        "400":
+          description: Bad Request
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Server Error
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/notifications/{id}:
+    get:
+      tags: [Notifications]
+      summary: Get notification by ID (includes attempts)
+      parameters:
+        - $ref: "#/components/parameters/CorrelationHeader"
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: OK
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotificationDetail"
+        "404":
+          description: Not found
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/notifications/{id}/cancel:
+    post:
+      tags: [Notifications]
+      summary: Cancel a notification (only if PENDING or QUEUED)
+      parameters:
+        - $ref: "#/components/parameters/CorrelationHeader"
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Canceled
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CancelResponse"
+        "404":
+          description: Not found
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Not cancelable
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotCancelableResponse"
+
+  /v1/notifications/batch:
+    post:
+      tags: [Batches]
+      summary: Create a batch of notifications (max 1000)
+      parameters:
+        - $ref: "#/components/parameters/CorrelationHeader"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateBatchRequest"
+      responses:
+        "201":
+          description: Created
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateBatchResponse"
+        "200":
+          description: OK (idempotency hit, already existed)
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateBatchResponse"
+        "400":
+          description: Bad Request
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Server Error
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/batches/{batchId}:
+    get:
+      tags: [Batches]
+      summary: Get batch summary (optionally with paginated items)
+      parameters:
+        - $ref: "#/components/parameters/CorrelationHeader"
+        - in: path
+          name: batchId
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: includeItems
+          schema:
+            type: boolean
+            default: false
+        - in: query
+          name: page
+          schema:
+            type: integer
+            default: 1
+            minimum: 1
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            default: 20
+            minimum: 1
+            maximum: 200
+      responses:
+        "200":
+          description: OK
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BatchSummaryResponse"
+        "404":
+          description: Not found
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+components:
+  parameters:
+    IdempotencyKey:
+      in: header
+      name: Idempotency-Key
+      required: false
+      schema:
+        type: string
+      description: |
+        If provided, create operations become idempotent. Same key returns the original result without creating/enqueueing again.
+    CorrelationHeader:
+      in: header
+      name: X-Correlation-Id
+      required: false
+      schema:
+        type: string
+      description: |
+        Correlation id for request tracing. If omitted, the server generates one and echoes it back.
+
+  headers:
+    CorrelationHeader:
+      schema:
+        type: string
+      description: Correlation id echoed by the server.
+
+  schemas:
+    Channel:
+      type: string
+      enum: [EMAIL, SMS, PUSH]
+
+    Priority:
+      type: string
+      enum: [HIGH, NORMAL, LOW]
+
+    NotificationStatus:
+      type: string
+      enum: [PENDING, QUEUED, PROCESSING, SENT, FAILED, CANCELED, SCHEDULED]
+
+    CreateNotificationRequest:
+      type: object
+      required: [recipient, channel, content]
+      properties:
+        recipient:
+          type: string
+        channel:
+          $ref: "#/components/schemas/Channel"
+        content:
+          type: string
+        priority:
+          $ref: "#/components/schemas/Priority"
+        scheduledAt:
+          type: string
+          description: RFC3339 or YYYY-MM-DD (UTC). If set, notification is scheduled and enqueued when due.
+
+    CreateNotificationResponse:
+      type: object
+      required: [id, status, correlationId]
+      properties:
+        id: { type: string }
+        status:
+          type: string
+          description: Current status after creation (e.g. QUEUED or SCHEDULED)
+        correlationId: { type: string }
+
+    ListNotificationsResponse:
+      type: object
+      required: [page, limit, total, items]
+      properties:
+        page: { type: integer }
+        limit: { type: integer }
+        total: { type: integer }
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/NotificationListItem"
+
+    NotificationListItem:
+      type: object
+      required:
+        [id, recipient, channel, priority, status, attemptCount, maxAttempts, correlationId, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        recipient: { type: string }
+        channel: { $ref: "#/components/schemas/Channel" }
+        priority: { $ref: "#/components/schemas/Priority" }
+        status: { $ref: "#/components/schemas/NotificationStatus" }
+        attemptCount: { type: integer }
+        maxAttempts: { type: integer }
+        nextRetryAt:
+          type: string
+          nullable: true
+        correlationId: { type: string }
+        createdAt: { type: string }
+        updatedAt: { type: string }
+
+    NotificationDetail:
+      type: object
+      required:
+        [id, recipient, channel, priority, status, attemptCount, maxAttempts, correlationId, createdAt, updatedAt, attempts]
+      properties:
+        id: { type: string }
+        recipient: { type: string }
+        channel: { $ref: "#/components/schemas/Channel" }
+        priority: { $ref: "#/components/schemas/Priority" }
+        status: { $ref: "#/components/schemas/NotificationStatus" }
+        attemptCount: { type: integer }
+        maxAttempts: { type: integer }
+        nextRetryAt:
+          type: string
+          nullable: true
+        correlationId: { type: string }
+        createdAt: { type: string }
+        updatedAt: { type: string }
+        attempts:
+          type: array
+          items:
+            $ref: "#/components/schemas/Attempt"
+
+    Attempt:
+      type: object
+      required: [attemptNo, createdAt]
+      properties:
+        attemptNo: { type: integer }
+        responseStatus:
+          type: integer
+          nullable: true
+        error:
+          type: string
+          nullable: true
+        latencyMs:
+          type: integer
+          nullable: true
+        createdAt:
+          type: string
+
+    CreateBatchRequest:
+      type: object
+      required: [notifications]
+      properties:
+        notifications:
+          type: array
+          maxItems: 1000
+          items:
+            $ref: "#/components/schemas/CreateNotificationRequest"
+
+    CreateBatchResponse:
+      type: object
+      required: [batchId, requestedCount, notificationIds]
+      properties:
+        batchId: { type: string }
+        requestedCount: { type: integer }
+        notificationIds:
+          type: array
+          items: { type: string }
+
+    BatchSummaryResponse:
+      type: object
+      required: [batchId, requestedCount, createdAt, total, breakdown]
+      properties:
+        batchId: { type: string }
+        requestedCount: { type: integer }
+        createdAt: { type: string }
+        total: { type: integer }
+        breakdown:
+          type: object
+          additionalProperties:
+            type: integer
+        itemsPage:
+          nullable: true
+          description: Present only when includeItems=true
+          type: object
+          properties:
+            page: { type: integer }
+            limit: { type: integer }
+            total: { type: integer }
+            items:
+              type: array
+              items:
+                $ref: "#/components/schemas/NotificationListItem"
+
+    CancelResponse:
+      type: object
+      required: [id, status]
+      properties:
+        id: { type: string }
+        status:
+          type: string
+          enum: [CANCELED]
+
+    NotCancelableResponse:
+      type: object
+      required: [error, status]
+      properties:
+        error:
+          type: string
+          enum: [not_cancelable]
+        status:
+          $ref: "#/components/schemas/NotificationStatus"
+
+    HealthResponse:
+      type: object
+      required: [status, db, redis, time]
+      properties:
+        status: { type: string }
+        db: { type: string }
+        redis: { type: string }
+        time: { type: string }
+
+    MetricsResponse:
+      type: object
+      required: [windowSeconds, since, results, attempts, queues]
+      properties:
+        windowSeconds: { type: integer }
+        since: { type: string }
+        results:
+          type: object
+          required: [sent, failed]
+          properties:
+            sent: { type: integer }
+            failed: { type: integer }
+        attempts:
+          type: object
+          required: [avgLatencyMs]
+          properties:
+            avgLatencyMs: { type: integer }
+        queues:
+          type: object
+          required: [totalDepth, depth]
+          properties:
+            totalDepth: { type: integer }
+            depth:
+              type: object
+              additionalProperties:
+                type: integer
+
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+        index:
+          type: integer
+          nullable: true
+          description: Present for batch validation errors.
+        cause:
+          type: string
+          nullable: true
+          description: Present for batch validation errors.
+        status:
+          type: string
+          nullable: true
+          description: Present for conflict-style errors (e.g. not_cancelable).

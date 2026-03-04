@@ -31,6 +31,23 @@ type RouterDeps struct {
 func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps) http.Handler {
 	mux := http.NewServeMux()
 
+	// OpenAPI
+	mux.HandleFunc("/openapi.yaml", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		serveOpenAPIYAML(w, r)
+	})
+
+	mux.HandleFunc("/docs", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		serveDocs(w, r)
+	})
+
 	// healthz
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		lg := observability.LoggerFromContext(r.Context(), logger)
@@ -707,7 +724,7 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 
 
 	return observability.CorrelationMiddleware(logger)(
-    	observability.RequestLogMiddleware(logger)(mux),
+		observability.RequestLogMiddleware(logger)(mux),
 	)
 }
 
