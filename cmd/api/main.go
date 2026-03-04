@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"log"
 	"net/http"
 	"os"
 	"os/signal"
@@ -12,22 +11,40 @@ import (
 	"github.com/Kite1717/event-driven-notification-system/internal/config"
 	"github.com/Kite1717/event-driven-notification-system/internal/httpapi"
 	"github.com/Kite1717/event-driven-notification-system/internal/observability"
+	"github.com/Kite1717/event-driven-notification-system/internal/queue"
+	"github.com/Kite1717/event-driven-notification-system/internal/store"
 )
 
 func main() {
 	cfg := config.MustLoad()
-
 	logger := observability.NewLogger(cfg.AppEnv)
+
+	ctx := context.Background()
+
+	pg, err := store.NewPostgres(ctx, cfg.Database)
+	if err != nil {
+		logger.Error("postgres init failed", "err", err)
+		os.Exit(1)
+	}
+	defer pg.Close()
+
+	rds, err := queue.NewRedis(cfg.RedisURL)
+	if err != nil {
+		logger.Error("redis init failed", "err", err)
+		os.Exit(1)
+	}
+	defer func() { _ = rds.Close() }()
+
 	logger.Info("api starting", "addr", cfg.APIAddr, "env", cfg.AppEnv)
 
 	srv := &http.Server{
 		Addr:              cfg.APIAddr,
-		Handler:           httpapi.NewRouter(cfg, logger),
+		Handler:           httpapi.NewRouter(cfg, logger, pg, rds),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
 	// Graceful shutdown
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	stopCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	go func() {
@@ -37,14 +54,12 @@ func main() {
 		}
 	}()
 
-	<-ctx.Done()
+	<-stopCtx.Done()
 	logger.Info("shutdown signal received")
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		log.Printf("shutdown error: %v", err)
-	}
+	_ = srv.Shutdown(shutdownCtx)
 	logger.Info("api stopped")
 }
