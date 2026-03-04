@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -248,3 +249,54 @@ WHERE id=$1;
 	_, err := r.pg.Pool.Exec(ctx, q, id)
 	return err
 }
+
+
+func (r *NotificationRepo) ListStuckProcessing(ctx context.Context, olderThan time.Duration, limit int) ([]Notification, error) {
+	const q = `
+SELECT id, attempt_count, max_attempts
+FROM notifications
+WHERE status='PROCESSING'
+  AND updated_at <= NOW() - ($1::interval)
+ORDER BY updated_at ASC
+LIMIT $2;
+`
+	// postgres interval expects string like '30 seconds'
+	intervalStr := fmt.Sprintf("%d seconds", int(olderThan.Seconds()))
+
+	rows, err := r.pg.Pool.Query(ctx, q, intervalStr, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Notification
+	for rows.Next() {
+		var n Notification
+		if err := rows.Scan(&n.ID, &n.AttemptCount, &n.MaxAttempts); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+func (r *NotificationRepo) RecoverProcessingToPending(ctx context.Context, id string) error {
+	const q = `
+UPDATE notifications
+SET status='PENDING', next_retry_at=NOW()
+WHERE id=$1 AND status='PROCESSING';
+`
+	_, err := r.pg.Pool.Exec(ctx, q, id)
+	return err
+}
+
+func (r *NotificationRepo) FailProcessing(ctx context.Context, id string) error {
+	const q = `
+UPDATE notifications
+SET status='FAILED', next_retry_at=NULL
+WHERE id=$1 AND status='PROCESSING';
+`
+	_, err := r.pg.Pool.Exec(ctx, q, id)
+	return err
+}
+

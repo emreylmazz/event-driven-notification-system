@@ -37,7 +37,9 @@ func main() {
 	repo := store.NewNotificationRepo(pg)
 	enq := queue.NewEnqueuer(rds)
 
-	logger.Info("scheduler starting")
+	stuckAfter := 30 * time.Second
+
+	logger.Info("scheduler starting", "stuckAfter", stuckAfter.String())
 
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
@@ -47,26 +49,58 @@ func main() {
 		case <-ctx.Done():
 			logger.Info("scheduler stopped")
 			return
+
 		case <-ticker.C:
+			// 1) Re-enqueue due retries (PENDING + next_retry_at <= now)
 			items, err := repo.ListDueRetries(ctx, 50)
 			if err != nil {
 				logger.Error("list due retries failed", "err", err)
-				continue
+			} else {
+				for _, n := range items {
+					if err := enq.Enqueue(ctx, n.Channel, n.Priority, n.ID); err != nil {
+						logger.Error("re-enqueue failed", "err", err, "id", n.ID, "channel", n.Channel)
+						continue
+					}
+					if err := repo.MarkQueuedAfterRetry(ctx, n.ID); err != nil {
+						logger.Error("mark queued after retry failed", "err", err, "id", n.ID)
+						continue
+					}
+					logger.Info("re-enqueued retry", "id", n.ID, "channel", n.Channel, "priority", n.Priority)
+				}
 			}
-			if len(items) == 0 {
+
+			// 2) Recover stuck PROCESSING notifications (crash/kill safety)
+			stuck, err := repo.ListStuckProcessing(ctx, stuckAfter, 50)
+			if err != nil {
+				logger.Error("list stuck processing failed", "err", err)
 				continue
 			}
 
-			for _, n := range items {
-				if err := enq.Enqueue(ctx, n.Channel, n.Priority, n.ID); err != nil {
-					logger.Error("re-enqueue failed", "err", err, "id", n.ID, "channel", n.Channel)
+			for _, n := range stuck {
+				// max attempts reached => FAIL
+				if n.AttemptCount >= n.MaxAttempts {
+					if err := repo.FailProcessing(ctx, n.ID); err != nil {
+						logger.Error("fail stuck processing failed", "err", err, "id", n.ID)
+						continue
+					}
+					logger.Error("stuck processing marked FAILED",
+						"id", n.ID,
+						"attempt", n.AttemptCount,
+						"maxAttempts", n.MaxAttempts,
+					)
 					continue
 				}
-				if err := repo.MarkQueuedAfterRetry(ctx, n.ID); err != nil {
-					logger.Error("mark queued after retry failed", "err", err, "id", n.ID)
+
+				// recover to pending for immediate retry
+				if err := repo.RecoverProcessingToPending(ctx, n.ID); err != nil {
+					logger.Error("recover stuck processing failed", "err", err, "id", n.ID)
 					continue
 				}
-				logger.Info("re-enqueued retry", "id", n.ID, "channel", n.Channel, "priority", n.Priority)
+				logger.Info("stuck processing recovered to PENDING",
+					"id", n.ID,
+					"attempt", n.AttemptCount,
+					"maxAttempts", n.MaxAttempts,
+				)
 			}
 		}
 	}
