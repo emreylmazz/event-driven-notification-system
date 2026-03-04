@@ -5,13 +5,14 @@ services:
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: notify
+      POSTGRES_DB: notify-docker
     ports:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d notify"]
+      test: ["CMD-SHELL", "pg_isready -U postgres -d notify-docker"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -29,6 +30,93 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+
+  db-init:
+    image: postgres:16-alpine
+    container_name: notify-db-init
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: postgres
+    command:
+      - sh
+      - -lc
+      - |
+        set -e
+        if psql -h postgres -U postgres -d postgres -Atqc "SELECT 1 FROM pg_database WHERE datname='notify-docker'" | grep -q 1; then
+          echo "DB exists: notify-docker"
+        else
+          echo "Creating DB: notify-docker"
+          psql -h postgres -U postgres -d postgres -c 'CREATE DATABASE "notify-docker";'
+        fi
+    restart: "no"
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: notify-migrate
+    env_file:
+      - .env.docker
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    command: ["/app/migrate", "-direction=up"]
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: notify-api
+    env_file:
+      - .env.docker
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    command: ["/app/api"]
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: notify-worker
+    env_file:
+      - .env.docker
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    command: ["/app/worker"]
+    restart: unless-stopped
+
+  scheduler:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: notify-scheduler
+    env_file:
+      - .env.docker
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    command: ["/app/scheduler"]
+    restart: unless-stopped
 
 volumes:
   pgdata:
