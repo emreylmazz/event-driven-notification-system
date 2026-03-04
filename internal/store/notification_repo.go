@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -37,6 +38,27 @@ type ListNotificationsFilter struct {
 	Channel *string
 	From    *time.Time
 	To      *time.Time
+	Page    int
+	Limit   int
+}
+
+type BatchSummary struct {
+	BatchID        string
+	RequestedCount int
+	CreatedAt      time.Time
+
+	Total       int
+	Pending     int
+	Queued      int
+	Processing  int
+	Sent        int
+	Failed      int
+	Canceled    int
+	Scheduled   int
+}
+
+type ListByBatchFilter struct {
+	BatchID string
 	Page    int
 	Limit   int
 }
@@ -568,5 +590,130 @@ ORDER BY created_at ASC;
 		ids = append(ids, id)
 	}
 	return ids, rows.Err()
+}
+
+func (r *NotificationRepo) GetBatchSummary(ctx context.Context, batchID string) (*BatchSummary, error) {
+	const qBatch = `
+SELECT id, requested_count, created_at
+FROM notification_batches
+WHERE id=$1;
+`
+	var id string
+	var requested int
+	var createdAt time.Time
+
+	if err := r.pg.Pool.QueryRow(ctx, qBatch, batchID).Scan(&id, &requested, &createdAt); err != nil {
+		if err == pgx.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	// Status breakdown
+	const qCounts = `
+SELECT status, COUNT(*)::int
+FROM notifications
+WHERE batch_id=$1
+GROUP BY status;
+`
+	rows, err := r.pg.Pool.Query(ctx, qCounts, batchID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	s := &BatchSummary{
+		BatchID:        id,
+		RequestedCount: requested,
+		CreatedAt:      createdAt,
+	}
+
+	for rows.Next() {
+		var st string
+		var cnt int
+		if err := rows.Scan(&st, &cnt); err != nil {
+			return nil, err
+		}
+		s.Total += cnt
+		switch strings.ToUpper(st) {
+		case "PENDING":
+			s.Pending = cnt
+		case "QUEUED":
+			s.Queued = cnt
+		case "PROCESSING":
+			s.Processing = cnt
+		case "SENT":
+			s.Sent = cnt
+		case "FAILED":
+			s.Failed = cnt
+		case "CANCELED":
+			s.Canceled = cnt
+		case "SCHEDULED":
+			s.Scheduled = cnt
+		}
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return s, nil
+}
+
+func (r *NotificationRepo) ListNotificationsByBatch(ctx context.Context, f ListByBatchFilter) (items []Notification, total int, err error) {
+	if f.Page <= 0 {
+		f.Page = 1
+	}
+	if f.Limit <= 0 {
+		f.Limit = 20
+	}
+	if f.Limit > 200 {
+		f.Limit = 200
+	}
+	offset := (f.Page - 1) * f.Limit
+
+	const qTotal = `SELECT COUNT(*)::int FROM notifications WHERE batch_id=$1;`
+	if err := r.pg.Pool.QueryRow(ctx, qTotal, f.BatchID).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	const q = `
+SELECT id, recipient, channel, priority, status, attempt_count, max_attempts, next_retry_at, correlation_id, created_at, updated_at
+FROM notifications
+WHERE batch_id=$1
+ORDER BY created_at ASC
+LIMIT $2 OFFSET $3;
+`
+	rows, err := r.pg.Pool.Query(ctx, q, f.BatchID, f.Limit, offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var n Notification
+		if err := rows.Scan(
+			&n.ID,
+			&n.Recipient,
+			&n.Channel,
+			&n.Priority,
+			&n.Status,
+			&n.AttemptCount,
+			&n.MaxAttempts,
+			&n.NextRetryAt,
+			&n.CorrelationID,
+			&n.CreatedAt,
+			&n.UpdatedAt,
+		); err != nil {
+			return nil, 0, err
+		}
+		items = append(items, n)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+
+	return items, total, nil
 }
 

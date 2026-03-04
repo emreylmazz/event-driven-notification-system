@@ -493,6 +493,113 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 		})
 	})
 
+	// GET /v1/batches/{batchId}
+	mux.HandleFunc("/v1/batches/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+
+		batchID := strings.TrimPrefix(r.URL.Path, "/v1/batches/")
+		batchID = strings.Trim(batchID, "/")
+		batchID = strings.TrimSpace(batchID)
+		if batchID == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing_batch_id"})
+			return
+		}
+
+		summary, err := deps.Repo.GetBatchSummary(r.Context(), batchID)
+		if err != nil {
+			logger.Error("get batch summary failed", "err", err, "batchId", batchID)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
+			return
+		}
+		if summary == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+			return
+		}
+
+		q := r.URL.Query()
+		includeItems := strings.EqualFold(strings.TrimSpace(q.Get("includeItems")), "true")
+
+		resp := map[string]any{
+			"batchId":        summary.BatchID,
+			"requestedCount": summary.RequestedCount,
+			"createdAt":      summary.CreatedAt,
+			"total":          summary.Total,
+			"breakdown": map[string]int{
+				"PENDING":    summary.Pending,
+				"QUEUED":     summary.Queued,
+				"PROCESSING": summary.Processing,
+				"SENT":       summary.Sent,
+				"FAILED":     summary.Failed,
+				"CANCELED":   summary.Canceled,
+				"SCHEDULED":  summary.Scheduled,
+			},
+		}
+
+		if !includeItems {
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
+
+		page := atoiDefault(q.Get("page"), 1)
+		limit := atoiDefault(q.Get("limit"), 20)
+		if limit > 200 {
+			limit = 200
+		}
+
+		items, total, err := deps.Repo.ListNotificationsByBatch(r.Context(), store.ListByBatchFilter{
+			BatchID: batchID,
+			Page:    page,
+			Limit:   limit,
+		})
+		if err != nil {
+			logger.Error("list batch notifications failed", "err", err, "batchId", batchID)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
+			return
+		}
+
+		type ItemDTO struct {
+			ID            string     `json:"id"`
+			Recipient     string     `json:"recipient"`
+			Channel       string     `json:"channel"`
+			Priority      string     `json:"priority"`
+			Status        string     `json:"status"`
+			AttemptCount  int        `json:"attemptCount"`
+			MaxAttempts   int        `json:"maxAttempts"`
+			NextRetryAt   *time.Time `json:"nextRetryAt,omitempty"`
+			CorrelationID string     `json:"correlationId"`
+			CreatedAt     time.Time  `json:"createdAt"`
+			UpdatedAt     time.Time  `json:"updatedAt"`
+		}
+
+		out := make([]ItemDTO, 0, len(items))
+		for _, n := range items {
+			out = append(out, ItemDTO{
+				ID:            n.ID,
+				Recipient:     n.Recipient,
+				Channel:       n.Channel,
+				Priority:      n.Priority,
+				Status:        n.Status,
+				AttemptCount:  n.AttemptCount,
+				MaxAttempts:   n.MaxAttempts,
+				NextRetryAt:   n.NextRetryAt,
+				CorrelationID: n.CorrelationID,
+				CreatedAt:     n.CreatedAt,
+				UpdatedAt:     n.UpdatedAt,
+			})
+		}
+
+		resp["itemsPage"] = map[string]any{
+			"page":  page,
+			"limit": limit,
+			"total": total,
+			"items": out,
+		}
+
+		writeJSON(w, http.StatusOK, resp)
+	})
 
 	return mux
 }
