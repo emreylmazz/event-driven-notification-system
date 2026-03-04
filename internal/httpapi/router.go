@@ -370,6 +370,130 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 	})
 
+	// POST /v1/notifications/batch
+	mux.HandleFunc("/v1/notifications/batch", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+
+		var req CreateBatchRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+			return
+		}
+
+		if len(req.Notifications) == 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "empty_batch"})
+			return
+		}
+		if len(req.Notifications) > 1000 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "batch_too_large"})
+			return
+		}
+
+		// Normalize + validate each item
+		items := make([]*store.Notification, 0, len(req.Notifications))
+		for i := range req.Notifications {
+			nreq := req.Notifications[i]
+			nreq.Channel = strings.ToUpper(strings.TrimSpace(nreq.Channel))
+			nreq.Priority = strings.ToUpper(strings.TrimSpace(nreq.Priority))
+			if nreq.Priority == "" {
+				nreq.Priority = "NORMAL"
+			}
+
+			if err := validateCreate(nreq); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{
+					"error": "invalid_item",
+					"index": i,
+					"cause": err.Error(),
+				})
+				return
+			}
+
+			items = append(items, &store.Notification{
+				Recipient: nreq.Recipient,
+				Channel:   nreq.Channel,
+				Content:   nreq.Content,
+				Priority:  nreq.Priority,
+				Status:    "PENDING",
+			})
+		}
+
+		// Batch create (+ optional idempotency)
+		idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+
+		var batchID string
+		var created bool
+		var err error
+
+		if idemKey != "" {
+			batchID, created, err = deps.Repo.CreateBatchWithIdempotency(r.Context(), idemKey, len(items))
+			if err != nil {
+				logger.Error("create batch with idempotency failed", "err", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
+				return
+			}
+
+			// Already exists => return existing batch content, do NOT re-insert, do NOT re-enqueue
+			if !created {
+				ids, err := deps.Repo.ListNotificationIDsByBatch(r.Context(), batchID)
+				if err != nil {
+					logger.Error("list batch ids failed", "err", err, "batchId", batchID)
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
+					return
+				}
+
+				writeJSON(w, http.StatusOK, CreateBatchResponse{
+					BatchID:         batchID,
+					RequestedCount:  len(ids),
+					NotificationIDs: ids,
+				})
+				return
+			}
+		} else {
+			batchID, err = deps.Repo.CreateBatch(r.Context(), len(items))
+			if err != nil {
+				logger.Error("create batch failed", "err", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
+				return
+			}
+		}
+
+		// Insert notifications (transaction)
+		if err := deps.Repo.CreateNotificationsForBatch(r.Context(), batchID, items); err != nil {
+			logger.Error("create notifications for batch failed", "err", err, "batchId", batchID)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
+			return
+		}
+
+		// Enqueue each + mark queued (best-effort)
+		ids := make([]string, 0, len(items))
+		for _, n := range items {
+			ids = append(ids, n.ID)
+
+			if err := deps.Enqueuer.Enqueue(r.Context(), n.Channel, n.Priority, n.ID); err != nil {
+				logger.Error("enqueue failed (batch item)", "err", err, "id", n.ID, "batchId", batchID)
+				// enqueue fail => mark failed to avoid stuck PENDING items
+				_ = deps.Repo.MarkFailed(r.Context(), n.ID)
+				continue
+			}
+			if err := deps.Repo.SetStatusQueued(r.Context(), n.ID); err != nil {
+				logger.Error("set queued failed (batch item)", "err", err, "id", n.ID, "batchId", batchID)
+				// queued update fail => mark failed
+				_ = deps.Repo.MarkFailed(r.Context(), n.ID)
+				continue
+			}
+		}
+
+		writeJSON(w, http.StatusCreated, CreateBatchResponse{
+			BatchID:         batchID,
+			RequestedCount:  len(items),
+			NotificationIDs: ids,
+		})
+	})
+
+
 	return mux
 }
 

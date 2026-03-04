@@ -13,3 +13,13 @@ type CreateNotificationResponse struct {
 	Status        string `json:"status"`
 	CorrelationID string `json:"correlationId"`
 }
+
+type CreateBatchRequest struct {
+	Notifications []CreateNotificationRequest `json:"notifications"`
+}
+
+type CreateBatchResponse struct {
+	BatchID        string   `json:"batchId"`
+	RequestedCount int      `json:"requestedCount"`
+	NotificationIDs []string `json:"notificationIds"`
+}

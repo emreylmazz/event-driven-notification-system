@@ -475,3 +475,98 @@ RETURNING status;
 	}
 	return false, true, st, nil
 }
+
+// CreateBatchWithIdempotency creates a batch row with (idempotency_key) if not exists.
+// Returns (created=true) when new batch inserted; otherwise created=false and returns existing batch id.
+func (r *NotificationRepo) CreateBatchWithIdempotency(ctx context.Context, key string, requestedCount int) (batchID string, created bool, err error) {
+	const q = `
+INSERT INTO notification_batches (idempotency_key, requested_count)
+VALUES ($1, $2)
+ON CONFLICT (idempotency_key) DO NOTHING
+RETURNING id;
+`
+	var id string
+	row := r.pg.Pool.QueryRow(ctx, q, key, requestedCount)
+	scanErr := row.Scan(&id)
+	if scanErr == nil {
+		return id, true, nil
+	}
+	if scanErr != pgx.ErrNoRows {
+		return "", false, scanErr
+	}
+
+	// conflict: fetch existing batch
+	const q2 = `SELECT id FROM notification_batches WHERE idempotency_key=$1;`
+	row2 := r.pg.Pool.QueryRow(ctx, q2, key)
+	if err2 := row2.Scan(&id); err2 != nil {
+		if err2 == pgx.ErrNoRows {
+			return "", false, scanErr
+		}
+		return "", false, err2
+	}
+	return id, false, nil
+}
+
+func (r *NotificationRepo) CreateBatch(ctx context.Context, requestedCount int) (batchID string, err error) {
+	const q = `
+INSERT INTO notification_batches (requested_count)
+VALUES ($1)
+RETURNING id;
+`
+	var id string
+	if err := r.pg.Pool.QueryRow(ctx, q, requestedCount).Scan(&id); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+
+func (r *NotificationRepo) CreateNotificationsForBatch(ctx context.Context, batchID string, items []*Notification) error {
+	tx, err := r.pg.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	const q = `
+INSERT INTO notifications (batch_id, recipient, channel, content, priority, status)
+VALUES ($1, $2, $3, $4, $5, $6)
+RETURNING id, status, correlation_id, attempt_count, max_attempts, created_at, updated_at;
+`
+	for _, n := range items {
+		if err := tx.QueryRow(ctx, q, batchID, n.Recipient, n.Channel, n.Content, n.Priority, n.Status).
+			Scan(&n.ID, &n.Status, &n.CorrelationID, &n.AttemptCount, &n.MaxAttempts, &n.CreatedAt, &n.UpdatedAt); err != nil {
+			return err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (r *NotificationRepo) ListNotificationIDsByBatch(ctx context.Context, batchID string) ([]string, error) {
+	const q = `
+SELECT id
+FROM notifications
+WHERE batch_id=$1
+ORDER BY created_at ASC;
+`
+	rows, err := r.pg.Pool.Query(ctx, q, batchID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
