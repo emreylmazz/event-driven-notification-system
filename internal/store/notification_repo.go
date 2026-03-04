@@ -49,6 +49,12 @@ func NewNotificationRepo(pg *Postgres) *NotificationRepo {
 	return &NotificationRepo{pg: pg}
 }
 
+// tiny helper to avoid importing strconv everywhere in this file
+func itoa(n int) string {
+	// fast enough for our usage
+	return fmt.Sprintf("%d", n)
+}
+
 func (r *NotificationRepo) Create(ctx context.Context, n *Notification) error {
 	const q = `
 INSERT INTO notifications (recipient, channel, content, priority, status)
@@ -436,8 +442,36 @@ LIMIT $` + itoa(argN) + ` OFFSET $` + itoa(argN+1) + `;
 	return items, total, nil
 }
 
-// tiny helper to avoid importing strconv everywhere in this file
-func itoa(n int) string {
-	// fast enough for our usage
-	return fmt.Sprintf("%d", n)
+// CancelIfPendingOrQueued sets status=CANCELED only if current status is PENDING or QUEUED.
+// Returns:
+// - canceled=true if updated to CANCELED
+// - exists=false if notification not found
+// - currentStatus filled when exists=true (either "CANCELED" after cancel, or existing non-cancelable status)
+func (r *NotificationRepo) CancelIfPendingOrQueued(ctx context.Context, id string) (canceled bool, exists bool, currentStatus string, err error) {
+	const qCancel = `
+UPDATE notifications
+SET status='CANCELED'
+WHERE id=$1 AND status IN ('PENDING','QUEUED')
+RETURNING status;
+`
+	var st string
+	row := r.pg.Pool.QueryRow(ctx, qCancel, id)
+	scanErr := row.Scan(&st)
+	if scanErr == nil {
+		return true, true, st, nil
+	}
+	if scanErr != pgx.ErrNoRows {
+		return false, false, "", scanErr
+	}
+
+	// Not canceled. Determine if not found or non-cancelable.
+	const qStatus = `SELECT status FROM notifications WHERE id=$1;`
+	row2 := r.pg.Pool.QueryRow(ctx, qStatus, id)
+	if err2 := row2.Scan(&st); err2 != nil {
+		if err2 == pgx.ErrNoRows {
+			return false, false, "", nil
+		}
+		return false, false, "", err2
+	}
+	return false, true, st, nil
 }

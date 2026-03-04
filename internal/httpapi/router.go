@@ -247,72 +247,127 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 	})
 
 	// GET /v1/notifications/{id}
+	// POST /v1/notifications/{id}/cancel
 	mux.HandleFunc("/v1/notifications/", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-
-		id := strings.TrimPrefix(r.URL.Path, "/v1/notifications/")
-		id = strings.TrimSpace(id)
-		if id == "" {
+		path := strings.TrimPrefix(r.URL.Path, "/v1/notifications/")
+		path = strings.Trim(path, "/")
+		if path == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing_id"})
 			return
 		}
 
-		n, err := deps.Repo.GetByID(r.Context(), id)
-		if err != nil {
-			logger.Error("get notification failed", "err", err, "id", id)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
+		parts := strings.Split(path, "/")
+
+		// /v1/notifications/{id}
+		if len(parts) == 1 {
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+
+			id := strings.TrimSpace(parts[0])
+			if id == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing_id"})
+				return
+			}
+
+			n, err := deps.Repo.GetByID(r.Context(), id)
+			if err != nil {
+				logger.Error("get notification failed", "err", err, "id", id)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
+				return
+			}
+			if n == nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+				return
+			}
+
+			attempts, err := deps.Repo.ListAttempts(r.Context(), id)
+			if err != nil {
+				logger.Error("list attempts failed", "err", err, "id", id)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
+				return
+			}
+
+			type AttemptDTO struct {
+				AttemptNo      int       `json:"attemptNo"`
+				ResponseStatus *int      `json:"responseStatus,omitempty"`
+				Error          *string   `json:"error,omitempty"`
+				LatencyMs      *int      `json:"latencyMs,omitempty"`
+				CreatedAt      time.Time `json:"createdAt"`
+			}
+
+			resp := map[string]any{
+				"id":            n.ID,
+				"recipient":     n.Recipient,
+				"channel":       n.Channel,
+				"priority":      n.Priority,
+				"status":        n.Status,
+				"attemptCount":  n.AttemptCount,
+				"maxAttempts":   n.MaxAttempts,
+				"nextRetryAt":   n.NextRetryAt,
+				"correlationId": n.CorrelationID,
+				"createdAt":     n.CreatedAt,
+				"updatedAt":     n.UpdatedAt,
+			}
+
+			var attemptDTOs []AttemptDTO
+			for _, a := range attempts {
+				attemptDTOs = append(attemptDTOs, AttemptDTO{
+					AttemptNo:      a.AttemptNo,
+					ResponseStatus: a.ResponseStatus,
+					Error:          a.Error,
+					LatencyMs:      a.LatencyMs,
+					CreatedAt:      a.CreatedAt,
+				})
+			}
+			resp["attempts"] = attemptDTOs
+
+			writeJSON(w, http.StatusOK, resp)
 			return
 		}
-		if n == nil {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
-			return
-		}
 
-		attempts, err := deps.Repo.ListAttempts(r.Context(), id)
-		if err != nil {
-			logger.Error("list attempts failed", "err", err, "id", id)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
-			return
-		}
+		// /v1/notifications/{id}/cancel
+		if len(parts) == 2 && strings.EqualFold(parts[1], "cancel") {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
 
-		type AttemptDTO struct {
-			AttemptNo      int       `json:"attemptNo"`
-			ResponseStatus *int      `json:"responseStatus,omitempty"`
-			Error          *string   `json:"error,omitempty"`
-			LatencyMs      *int      `json:"latencyMs,omitempty"`
-			CreatedAt      time.Time `json:"createdAt"`
-		}
+			id := strings.TrimSpace(parts[0])
+			if id == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing_id"})
+				return
+			}
 
-		resp := map[string]any{
-			"id":            n.ID,
-			"recipient":     n.Recipient,
-			"channel":       n.Channel,
-			"priority":      n.Priority,
-			"status":        n.Status,
-			"attemptCount":  n.AttemptCount,
-			"maxAttempts":   n.MaxAttempts,
-			"nextRetryAt":   n.NextRetryAt,
-			"correlationId": n.CorrelationID,
-			"createdAt":     n.CreatedAt,
-			"updatedAt":     n.UpdatedAt,
-		}
+			canceled, exists, currentStatus, err := deps.Repo.CancelIfPendingOrQueued(r.Context(), id)
+			if err != nil {
+				logger.Error("cancel notification failed", "err", err, "id", id)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
+				return
+			}
 
-		var attemptDTOs []AttemptDTO
-		for _, a := range attempts {
-			attemptDTOs = append(attemptDTOs, AttemptDTO{
-				AttemptNo:      a.AttemptNo,
-				ResponseStatus: a.ResponseStatus,
-				Error:          a.Error,
-				LatencyMs:      a.LatencyMs,
-				CreatedAt:      a.CreatedAt,
+			if !exists {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+				return
+			}
+
+			if !canceled {
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"error":  "not_cancelable",
+					"status": currentStatus,
+				})
+				return
+			}
+
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id":     id,
+				"status": "CANCELED",
 			})
+			return
 		}
-		resp["attempts"] = attemptDTOs
 
-		writeJSON(w, http.StatusOK, resp)
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 	})
 
 	return mux
