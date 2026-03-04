@@ -2,7 +2,9 @@ package httpapi
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -58,99 +60,199 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 		writeJSON(w, code, resp)
 	})
 
-	// POST /v1/notifications
+	// GET /v1/notifications (list)  OR  POST /v1/notifications (create)
 	mux.HandleFunc("/v1/notifications", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
+		switch r.Method {
+
+		case http.MethodGet:
+			// list with filters + pagination
+			q := r.URL.Query()
+
+			status := strings.ToUpper(strings.TrimSpace(q.Get("status")))
+			channel := strings.ToUpper(strings.TrimSpace(q.Get("channel")))
+
+			page := atoiDefault(q.Get("page"), 1)
+			limit := atoiDefault(q.Get("limit"), 20)
+			if limit > 200 {
+				limit = 200
+			}
+
+			var fromPtr *time.Time
+			var toPtr *time.Time
+
+			if v := strings.TrimSpace(q.Get("from")); v != "" {
+				t, err := parseTimeAny(v)
+				if err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_from"})
+					return
+				}
+				fromPtr = &t
+			}
+			if v := strings.TrimSpace(q.Get("to")); v != "" {
+				t, err := parseTimeAny(v)
+				if err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_to"})
+					return
+				}
+				toPtr = &t
+			}
+
+			var statusPtr *string
+			var channelPtr *string
+			if status != "" {
+				statusPtr = &status
+			}
+			if channel != "" {
+				channelPtr = &channel
+			}
+
+			items, total, err := deps.Repo.ListNotifications(r.Context(), store.ListNotificationsFilter{
+				Status:  statusPtr,
+				Channel: channelPtr,
+				From:    fromPtr,
+				To:      toPtr,
+				Page:    page,
+				Limit:   limit,
+			})
+			if err != nil {
+				logger.Error("list notifications failed", "err", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
+				return
+			}
+
+			type ItemDTO struct {
+				ID            string     `json:"id"`
+				Recipient     string     `json:"recipient"`
+				Channel       string     `json:"channel"`
+				Priority      string     `json:"priority"`
+				Status        string     `json:"status"`
+				AttemptCount  int        `json:"attemptCount"`
+				MaxAttempts   int        `json:"maxAttempts"`
+				NextRetryAt   *time.Time `json:"nextRetryAt,omitempty"`
+				CorrelationID string     `json:"correlationId"`
+				CreatedAt     time.Time  `json:"createdAt"`
+				UpdatedAt     time.Time  `json:"updatedAt"`
+			}
+
+			out := make([]ItemDTO, 0, len(items))
+			for _, n := range items {
+				out = append(out, ItemDTO{
+					ID:            n.ID,
+					Recipient:     n.Recipient,
+					Channel:       n.Channel,
+					Priority:      n.Priority,
+					Status:        n.Status,
+					AttemptCount:  n.AttemptCount,
+					MaxAttempts:   n.MaxAttempts,
+					NextRetryAt:   n.NextRetryAt,
+					CorrelationID: n.CorrelationID,
+					CreatedAt:     n.CreatedAt,
+					UpdatedAt:     n.UpdatedAt,
+				})
+			}
+
+			writeJSON(w, http.StatusOK, map[string]any{
+				"page":  page,
+				"limit": limit,
+				"total": total,
+				"items": out,
+			})
+			return
+
+		case http.MethodPost:
+			// create
+			var req CreateNotificationRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+				return
+			}
+
+			// normalize defaults
+			req.Channel = strings.ToUpper(strings.TrimSpace(req.Channel))
+			req.Priority = strings.ToUpper(strings.TrimSpace(req.Priority))
+			if req.Priority == "" {
+				req.Priority = "NORMAL"
+			}
+
+			if err := validateCreate(req); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+
+			n := &store.Notification{
+				Recipient: req.Recipient,
+				Channel:   req.Channel,
+				Content:   req.Content,
+				Priority:  req.Priority,
+				Status:    "PENDING",
+			}
+
+			// Idempotency
+			idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+
+			created := true
+			if idemKey != "" {
+				var err error
+				created, err = deps.Repo.CreateWithIdempotency(r.Context(), idemKey, n)
+				if err != nil {
+					logger.Error("create with idempotency db failed", "err", err)
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
+					return
+				}
+			} else {
+				if err := deps.Repo.Create(r.Context(), n); err != nil {
+					logger.Error("create notification db failed", "err", err)
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
+					return
+				}
+			}
+
+			// Already exists => do NOT enqueue again
+			if !created {
+				resp := CreateNotificationResponse{
+					ID:            n.ID,
+					Status:        n.Status,
+					CorrelationID: n.CorrelationID,
+				}
+				writeJSON(w, http.StatusOK, resp)
+				return
+			}
+
+			// enqueue
+			if err := deps.Enqueuer.Enqueue(r.Context(), n.Channel, n.Priority, n.ID); err != nil {
+				logger.Error("enqueue failed", "err", err, "id", n.ID)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "enqueue_error"})
+				return
+			}
+
+			// mark queued
+			if err := deps.Repo.SetStatusQueued(r.Context(), n.ID); err != nil {
+				logger.Error("set queued failed", "err", err, "id", n.ID)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
+				return
+			}
+
+			resp := CreateNotificationResponse{
+				ID:            n.ID,
+				Status:        "QUEUED",
+				CorrelationID: n.CorrelationID,
+			}
+			writeJSON(w, http.StatusCreated, resp)
+			return
+
+		default:
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-
-		var req CreateNotificationRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
-			return
-		}
-
-		// normalize defaults
-		req.Channel = strings.ToUpper(strings.TrimSpace(req.Channel))
-		req.Priority = strings.ToUpper(strings.TrimSpace(req.Priority))
-		if req.Priority == "" {
-			req.Priority = "NORMAL"
-		}
-
-		if err := validateCreate(req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
-
-		n := &store.Notification{
-			Recipient: req.Recipient,
-			Channel:   req.Channel,
-			Content:   req.Content,
-			Priority:  req.Priority,
-			Status:    "PENDING",
-		}
-
-		//Idempotency
-		idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-
-		created := true
-		if idemKey != "" {
-			var err error
-			created, err = deps.Repo.CreateWithIdempotency(r.Context(), idemKey, n)
-			if err != nil {
-				logger.Error("create with idempotency db failed", "err", err)
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
-				return
-			}
-		} else {
-			if err := deps.Repo.Create(r.Context(), n); err != nil {
-				logger.Error("create notification db failed", "err", err)
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
-				return
-			}
-		}
-
-		// Already exists => do NOT enqueue again
-		if !created {
-			resp := CreateNotificationResponse{
-				ID:            n.ID,
-				Status:        n.Status,
-				CorrelationID: n.CorrelationID,
-			}
-			writeJSON(w, http.StatusOK, resp)
-			return
-		}
-
-		// enqueue
-		if err := deps.Enqueuer.Enqueue(r.Context(), n.Channel, n.Priority, n.ID); err != nil {
-			logger.Error("enqueue failed", "err", err, "id", n.ID)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "enqueue_error"})
-			return
-		}
-
-		// mark queued
-		if err := deps.Repo.SetStatusQueued(r.Context(), n.ID); err != nil {
-			logger.Error("set queued failed", "err", err, "id", n.ID)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
-			return
-		}
-
-		resp := CreateNotificationResponse{
-			ID:            n.ID,
-			Status:        "QUEUED",
-			CorrelationID: n.CorrelationID,
-		}
-		writeJSON(w, http.StatusCreated, resp)
 	})
-	// GET /v1/notifications
+
+	// GET /v1/notifications/{id}
 	mux.HandleFunc("/v1/notifications/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
 
-		// /v1/notifications/{id}
 		id := strings.TrimPrefix(r.URL.Path, "/v1/notifications/")
 		id = strings.TrimSpace(id)
 		if id == "" {
@@ -177,21 +279,22 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 		}
 
 		type AttemptDTO struct {
-			AttemptNo      int        `json:"attemptNo"`
-			ResponseStatus *int       `json:"responseStatus,omitempty"`
-			Error          *string    `json:"error,omitempty"`
-			LatencyMs      *int       `json:"latencyMs,omitempty"`
-			CreatedAt      time.Time  `json:"createdAt"`
+			AttemptNo      int       `json:"attemptNo"`
+			ResponseStatus *int      `json:"responseStatus,omitempty"`
+			Error          *string   `json:"error,omitempty"`
+			LatencyMs      *int      `json:"latencyMs,omitempty"`
+			CreatedAt      time.Time `json:"createdAt"`
 		}
 
 		resp := map[string]any{
-			"id":          n.ID,
-			"recipient":   n.Recipient,
-			"channel":     n.Channel,
-			"priority":    n.Priority,
-			"status":      n.Status,
-			"attemptCount": n.AttemptCount,
-			"maxAttempts":  n.MaxAttempts,
+			"id":            n.ID,
+			"recipient":     n.Recipient,
+			"channel":       n.Channel,
+			"priority":      n.Priority,
+			"status":        n.Status,
+			"attemptCount":  n.AttemptCount,
+			"maxAttempts":   n.MaxAttempts,
+			"nextRetryAt":   n.NextRetryAt,
 			"correlationId": n.CorrelationID,
 			"createdAt":     n.CreatedAt,
 			"updatedAt":     n.UpdatedAt,
@@ -212,7 +315,6 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 		writeJSON(w, http.StatusOK, resp)
 	})
 
-
 	return mux
 }
 
@@ -220,4 +322,26 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func atoiDefault(s string, def int) int {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return def
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return def
+	}
+	return n
+}
+
+func parseTimeAny(s string) (time.Time, error) {
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t, nil
+	}
+	if t, err := time.Parse("2006-01-02", s); err == nil {
+		return t.UTC(), nil
+	}
+	return time.Time{}, fmt.Errorf("invalid time: %s", s)
 }

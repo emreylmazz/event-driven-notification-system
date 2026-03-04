@@ -21,6 +21,7 @@ type Notification struct {
 	UpdatedAt     time.Time
 	AttemptCount int
 	MaxAttempts  int
+	NextRetryAt  *time.Time
 }
 
 type Attempt struct {
@@ -29,6 +30,15 @@ type Attempt struct {
 	Error         *string
 	LatencyMs     *int
 	CreatedAt     time.Time
+}
+
+type ListNotificationsFilter struct {
+	Status  *string
+	Channel *string
+	From    *time.Time
+	To      *time.Time
+	Page    int
+	Limit   int
 }
 
 type NotificationRepo struct {
@@ -330,4 +340,104 @@ ORDER BY attempt_no ASC;
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+
+func (r *NotificationRepo) ListNotifications(ctx context.Context, f ListNotificationsFilter) (items []Notification, total int, err error) {
+	// defaults
+	if f.Page <= 0 {
+		f.Page = 1
+	}
+	if f.Limit <= 0 {
+		f.Limit = 20
+	}
+	if f.Limit > 200 {
+		f.Limit = 200
+	}
+	offset := (f.Page - 1) * f.Limit
+
+	// dynamic WHERE
+	where := "WHERE 1=1"
+	args := []any{}
+	argN := 1
+
+	if f.Status != nil && *f.Status != "" {
+		where += " AND status=$" + itoa(argN)
+		args = append(args, *f.Status)
+		argN++
+	}
+	if f.Channel != nil && *f.Channel != "" {
+		where += " AND channel=$" + itoa(argN)
+		args = append(args, *f.Channel)
+		argN++
+	}
+	if f.From != nil {
+		where += " AND created_at >= $" + itoa(argN)
+		args = append(args, *f.From)
+		argN++
+	}
+	if f.To != nil {
+		where += " AND created_at <= $" + itoa(argN)
+		args = append(args, *f.To)
+		argN++
+	}
+
+	// 1) total count
+	{
+		qCount := "SELECT COUNT(*) FROM notifications " + where
+		if err := r.pg.Pool.QueryRow(ctx, qCount, args...).Scan(&total); err != nil {
+			return nil, 0, err
+		}
+	}
+
+	// 2) list page
+	q := `
+SELECT id, recipient, channel, content, priority, status, correlation_id,
+       attempt_count, max_attempts, next_retry_at, created_at, updated_at
+FROM notifications
+` + where + `
+ORDER BY created_at DESC
+LIMIT $` + itoa(argN) + ` OFFSET $` + itoa(argN+1) + `;
+`
+
+	args = append(args, f.Limit, offset)
+
+	rows, err := r.pg.Pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var n Notification
+		if err := rows.Scan(
+			&n.ID,
+			&n.Recipient,
+			&n.Channel,
+			&n.Content,
+			&n.Priority,
+			&n.Status,
+			&n.CorrelationID,
+			&n.AttemptCount,
+			&n.MaxAttempts,
+			&n.NextRetryAt,
+			&n.CreatedAt,
+			&n.UpdatedAt,
+		); err != nil {
+			return nil, 0, err
+		}
+		items = append(items, n)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+
+	return items, total, nil
+}
+
+// tiny helper to avoid importing strconv everywhere in this file
+func itoa(n int) string {
+	// fast enough for our usage
+	return fmt.Sprintf("%d", n)
 }
