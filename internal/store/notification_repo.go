@@ -61,3 +61,51 @@ WHERE id=$1;
 	}
 	return &n, nil
 }
+
+func (r *NotificationRepo) GetByIdempotencyKey(ctx context.Context, key string) (*Notification, error) {
+	const q = `
+SELECT id, recipient, channel, content, priority, status, correlation_id, created_at, updated_at
+FROM notifications
+WHERE idempotency_key = $1;
+`
+	var n Notification
+	err := r.pg.Pool.QueryRow(ctx, q, key).Scan(
+		&n.ID, &n.Recipient, &n.Channel, &n.Content, &n.Priority, &n.Status, &n.CorrelationID, &n.CreatedAt, &n.UpdatedAt,
+	)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &n, nil
+}
+
+// CreateWithIdempotency inserts the row only if idempotency_key doesn't exist.
+// Returns (created=true) when a new row was inserted, otherwise created=false and returns existing row.
+func (r *NotificationRepo) CreateWithIdempotency(ctx context.Context, key string, n *Notification) (created bool, err error) {
+	const q = `
+INSERT INTO notifications (recipient, channel, content, priority, status, idempotency_key)
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (idempotency_key) DO NOTHING
+RETURNING id, status, correlation_id, created_at, updated_at;
+`
+	row := r.pg.Pool.QueryRow(ctx, q, n.Recipient, n.Channel, n.Content, n.Priority, n.Status, key)
+	scanErr := row.Scan(&n.ID, &n.Status, &n.CorrelationID, &n.CreatedAt, &n.UpdatedAt)
+	if scanErr == nil {
+		return true, nil
+	}
+
+	// If DO NOTHING happened, Scan will error because there's no row.
+	// In that case, fetch the existing row.
+	existing, gerr := r.GetByIdempotencyKey(ctx, key)
+	if gerr != nil {
+		return false, gerr
+	}
+	if existing == nil {
+		// unexpected
+		return false, scanErr
+	}
+	*n = *existing
+	return false, nil
+}

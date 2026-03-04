@@ -91,9 +91,34 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 			Status:    "PENDING",
 		}
 
-		if err := deps.Repo.Create(r.Context(), n); err != nil {
-			logger.Error("create notification db failed", "err", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
+		//Idempotency
+		idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+
+		created := true
+		if idemKey != "" {
+			var err error
+			created, err = deps.Repo.CreateWithIdempotency(r.Context(), idemKey, n)
+			if err != nil {
+				logger.Error("create with idempotency db failed", "err", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
+				return
+			}
+		} else {
+			if err := deps.Repo.Create(r.Context(), n); err != nil {
+				logger.Error("create notification db failed", "err", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
+				return
+			}
+		}
+
+		// Already exists => do NOT enqueue again
+		if !created {
+			resp := CreateNotificationResponse{
+				ID:            n.ID,
+				Status:        n.Status,
+				CorrelationID: n.CorrelationID,
+			}
+			writeJSON(w, http.StatusOK, resp)
 			return
 		}
 
@@ -107,7 +132,6 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 		// mark queued
 		if err := deps.Repo.SetStatusQueued(r.Context(), n.ID); err != nil {
 			logger.Error("set queued failed", "err", err, "id", n.ID)
-			// enqueue oldu; status update fail -> 500
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
 			return
 		}
