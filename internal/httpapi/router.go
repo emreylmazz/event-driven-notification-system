@@ -50,6 +50,11 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 
 	// healthz
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if deps.PG == nil || deps.Redis == nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("ok"))
+			return
+		}
 		lg := observability.LoggerFromContext(r.Context(), logger)
 		dbErr := deps.PG.Ping(r.Context())
 		rdErr := deps.Redis.Ping(r.Context())
@@ -653,6 +658,11 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 
 	// GET /metrics (JSON)
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		if deps.PG == nil || deps.Redis == nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("# metrics unavailable (no deps)\n"))
+			return
+		}
 		lg := observability.LoggerFromContext(r.Context(), logger)
 		if r.Method != http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -721,7 +731,6 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 			},
 		})
 	})
-
 
 	return observability.CorrelationMiddleware(logger)(
 		observability.RequestLogMiddleware(logger)(mux),
