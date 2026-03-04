@@ -43,6 +43,7 @@ func main() {
 
 	repo := store.NewNotificationRepo(pg)
 	deq := queue.NewDequeuer(rds)
+	rl := queue.NewRateLimiter(rds)
 
 	logger.Info("worker starting")
 
@@ -92,8 +93,27 @@ func main() {
 					"from", fromKey,
 				)
 
+				limit := rateLimitFor(cfg, n.Channel)
+				allowed, err := rl.AllowPerSecond(ctx, n.Channel, limit)
+				if err != nil {
+					logger.Error("rate limiter error", "err", err, "channel", n.Channel, "id", n.ID)
+					// retry schedule (1s)
+					next := time.Now().UTC().Add(1 * time.Second)
+					_ = repo.ScheduleRetry(ctx, n.ID, n.AttemptCount, next) // leave it without increasing attempt_count.
+					continue
+				}
+				if !allowed {
+					// rate limited => re-queue later (attempt without increasing)
+					next := time.Now().UTC().Add(1 * time.Second)
+					if err := repo.ScheduleRetry(ctx, n.ID, n.AttemptCount, next); err != nil {
+						logger.Error("schedule retry (rate limited) failed", "err", err, "id", n.ID)
+					}
+					logger.Info("rate limited, retry scheduled", "id", n.ID, "channel", n.Channel, "retryAt", next.Format(time.RFC3339))
+					continue
+				}
+
 				attemptNo := n.AttemptCount + 1
-				
+
 				start := time.Now()
 				status, raw, parsed, sendErr := prov.Send(ctx, provider.SendRequest{
 					To:      n.Recipient,
@@ -211,4 +231,17 @@ func backoffDelay(attemptNo int) time.Duration {
 	// jitter 0-250ms
 	j := time.Duration(time.Now().UnixNano()%250) * time.Millisecond
 	return d + j
+}
+
+func rateLimitFor(cfg config.Config, channel string) int {
+	switch channel {
+	case "SMS":
+		return cfg.SMSRatePerSec
+	case "EMAIL":
+		return cfg.EmailRatePerSec
+	case "PUSH":
+		return cfg.PushRatePerSec
+	default:
+		return 0
+	}
 }

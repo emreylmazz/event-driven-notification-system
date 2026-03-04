@@ -3,7 +3,8 @@ package config
 import (
 	"fmt"
 	"os"
-
+	"strconv"
+	
 	"github.com/joho/godotenv"
 )
 
@@ -13,6 +14,10 @@ type Config struct {
 	Database   string // postgres DSN
 	RedisURL   string // redis url
 	WebhookURL string // provider webhook endpoint (used by worker)
+	//rate limit configs
+	SMSRatePerSec   int
+	EmailRatePerSec int
+	PushRatePerSec  int
 }
 
 func MustLoad() Config {
@@ -24,6 +29,9 @@ func MustLoad() Config {
 		Database:   getenv("DATABASE_URL", "postgres://postgres:postgres@localhost:5432/notify?sslmode=disable"),
 		RedisURL:   getenv("REDIS_URL", "redis://localhost:6379/0"),
 		WebhookURL: getenv("WEBHOOK_URL", ""),
+		SMSRatePerSec:   getenvInt("SMS_RATE_PER_SEC", 5),
+		EmailRatePerSec: getenvInt("EMAIL_RATE_PER_SEC", 20),
+		PushRatePerSec:  getenvInt("PUSH_RATE_PER_SEC", 50),
 	}
 
 	// Minimal sanity checks (API requires)
@@ -45,4 +53,16 @@ func getenv(k, def string) string {
 
 func (c Config) String() string {
 	return fmt.Sprintf("env=%s addr=%s", c.AppEnv, c.APIAddr)
+}
+
+func getenvInt(k string, def int) int {
+	v := os.Getenv(k)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return def
+	}
+	return n
 }
