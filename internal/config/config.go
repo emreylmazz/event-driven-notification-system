@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	
+
 	"github.com/joho/godotenv"
 )
 
@@ -28,10 +28,10 @@ func MustLoad() Config {
 		APIAddr:    getenv("API_ADDR", ":8080"),
 		Database:   getenv("DATABASE_URL", "postgres://postgres:postgres@localhost:5432/notify?sslmode=disable"),
 		RedisURL:   getenv("REDIS_URL", "redis://localhost:6379/0"),
-		WebhookURL: getenv("WEBHOOK_URL", ""),
-		SMSRatePerSec:   getenvInt("SMS_RATE_PER_SEC", 5),
-		EmailRatePerSec: getenvInt("EMAIL_RATE_PER_SEC", 20),
-		PushRatePerSec:  getenvInt("PUSH_RATE_PER_SEC", 50),
+		WebhookURL: getenv("WEBHOOK_URL", "https://webhook.site/"),
+		SMSRatePerSec:   getenvInt("SMS_RATE_PER_SEC", 100),
+		EmailRatePerSec: getenvInt("EMAIL_RATE_PER_SEC", 100),
+		PushRatePerSec:  getenvInt("PUSH_RATE_PER_SEC", 100),
 	}
 
 	// Minimal sanity checks (API requires)
