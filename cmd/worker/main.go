@@ -9,6 +9,7 @@ import (
 
 	"github.com/Kite1717/event-driven-notification-system/internal/config"
 	"github.com/Kite1717/event-driven-notification-system/internal/observability"
+	"github.com/Kite1717/event-driven-notification-system/internal/provider"
 	"github.com/Kite1717/event-driven-notification-system/internal/queue"
 	"github.com/Kite1717/event-driven-notification-system/internal/store"
 )
@@ -33,6 +34,12 @@ func main() {
 		os.Exit(1)
 	}
 	defer func() { _ = rds.Close() }()
+
+	if cfg.WebhookURL == "" {
+		logger.Error("WEBHOOK_URL is required for worker")
+		os.Exit(1)
+	}
+	prov := provider.NewWebhookClient(cfg.WebhookURL)
 
 	repo := store.NewNotificationRepo(pg)
 	deq := queue.NewDequeuer(rds)
@@ -72,7 +79,6 @@ func main() {
 					continue
 				}
 				if !claimed {
-					// already processed / canceled / another worker claimed it
 					logger.Info("not claimed (skipping)", "id", id, "from", fromKey, "channel", channel)
 					continue
 				}
@@ -84,6 +90,68 @@ func main() {
 					"status", n.Status, // PROCESSING
 					"correlationId", n.CorrelationID,
 					"from", fromKey,
+				)
+
+				// provider call
+				start := time.Now()
+				status, raw, parsed, sendErr := prov.Send(ctx, provider.SendRequest{
+					To:      n.Recipient,
+					Channel: n.Channel,
+					Content: n.Content,
+				})
+
+				lat := int(time.Since(start).Milliseconds())
+				rawStr := string(raw)
+
+				// attempt log (attempt 1 for now)
+				statusPtr := &status
+				bodyPtr := &rawStr
+				latPtr := &lat
+
+				reqPayload := map[string]any{
+					"to":      n.Recipient,
+					"channel": n.Channel,
+					"content": n.Content,
+				}
+
+				if sendErr != nil {
+					e := sendErr.Error()
+					errPtr := &e
+
+					if err := repo.AddAttempt(ctx, n.ID, 1, reqPayload, statusPtr, bodyPtr, errPtr, latPtr); err != nil {
+						logger.Error("add attempt failed", "err", err, "id", n.ID)
+					}
+					if err := repo.MarkFailed(ctx, n.ID); err != nil {
+						logger.Error("mark failed db error", "err", err, "id", n.ID)
+					}
+
+					logger.Error("provider send failed",
+						"id", n.ID,
+						"providerStatus", status,
+						"latencyMs", lat,
+						"err", sendErr,
+					)
+					continue
+				}
+
+				// success
+				providerMsgID := ""
+				if parsed != nil {
+					providerMsgID = parsed.MessageID
+				}
+
+				if err := repo.AddAttempt(ctx, n.ID, 1, reqPayload, statusPtr, bodyPtr, nil, latPtr); err != nil {
+					logger.Error("add attempt failed", "err", err, "id", n.ID)
+				}
+				if err := repo.MarkSent(ctx, n.ID, providerMsgID); err != nil {
+					logger.Error("mark sent db error", "err", err, "id", n.ID)
+				}
+
+				logger.Info("notification sent",
+					"id", n.ID,
+					"providerMessageId", providerMsgID,
+					"providerStatus", status,
+					"latencyMs", lat,
 				)
 			}
 		}()

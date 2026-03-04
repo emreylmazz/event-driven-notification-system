@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -131,3 +132,31 @@ RETURNING id, recipient, channel, content, priority, status, correlation_id, cre
 	}
 	return &n, true, nil
 }
+
+func (r *NotificationRepo) MarkSent(ctx context.Context, id string, providerMessageID string) error {
+	const q = `
+UPDATE notifications
+SET status='SENT', provider_message_id=$2
+WHERE id=$1;
+`
+	_, err := r.pg.Pool.Exec(ctx, q, id, providerMessageID)
+	return err
+}
+
+func (r *NotificationRepo) MarkFailed(ctx context.Context, id string) error {
+	const q = `UPDATE notifications SET status='FAILED' WHERE id=$1;`
+	_, err := r.pg.Pool.Exec(ctx, q, id)
+	return err
+}
+
+func (r *NotificationRepo) AddAttempt(ctx context.Context, id string, attemptNo int, reqPayload any, respStatus *int, respBody *string, errText *string, latencyMs *int) error {
+	const q = `
+INSERT INTO notification_attempts (notification_id, attempt_no, request_payload, response_status, response_body, error, latency_ms)
+VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7);
+`
+	b, _ := json.Marshal(reqPayload)
+
+	_, err := r.pg.Pool.Exec(ctx, q, id, attemptNo, string(b), respStatus, respBody, errText, latencyMs)
+	return err
+}
+
