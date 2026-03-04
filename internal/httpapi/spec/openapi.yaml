@@ -3,7 +3,7 @@ info:
   title: Event Driven Notification System API
   version: "0.1.0"
   description: |
-    Async notification system with priorities, retries, batch ingestion, scheduling, metrics, and idempotency.
+    Async notification system with priorities, retries, batch ingestion, scheduling, metrics, idempotency, and templates.
 servers:
   - url: http://localhost:8080
 
@@ -11,6 +11,7 @@ tags:
   - name: Health
   - name: Notifications
   - name: Batches
+  - name: Templates
   - name: Observability
 
 paths:
@@ -149,7 +150,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ListNotificationsResponse"
         "400":
-          description: Bad Request
+          description: Bad Request (e.g. invalid_from, invalid_to)
           headers:
             X-Correlation-Id:
               $ref: "#/components/headers/CorrelationHeader"
@@ -160,7 +161,10 @@ paths:
 
     post:
       tags: [Notifications]
-      summary: Create a notification (async)
+      summary: Create a notification (async) (supports templates)
+      description: |
+        Creates a notification in PENDING state, optionally applies a template (template or templateId with vars),
+        optionally schedules it (scheduledAt), and enqueues immediately if not scheduled.
       parameters:
         - $ref: "#/components/parameters/CorrelationHeader"
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -190,7 +194,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/CreateNotificationResponse"
         "400":
-          description: Bad Request
+          description: |
+            Bad Request (e.g. invalid_json, invalid_scheduled_at, template_not_found, invalid_template, missing_vars, etc.)
           headers:
             X-Correlation-Id:
               $ref: "#/components/headers/CorrelationHeader"
@@ -283,6 +288,9 @@ paths:
     post:
       tags: [Batches]
       summary: Create a batch of notifications (max 1000)
+      description: |
+        Creates up to 1000 notifications in a batch. Uses the same CreateNotificationRequest schema per item.
+        Note: Template application for batch items depends on server implementation (schema supports it).
       parameters:
         - $ref: "#/components/parameters/CorrelationHeader"
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -312,7 +320,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/CreateBatchResponse"
         "400":
-          description: Bad Request
+          description: Bad Request (e.g. invalid_json, empty_batch, batch_too_large, invalid_item)
           headers:
             X-Correlation-Id:
               $ref: "#/components/headers/CorrelationHeader"
@@ -379,6 +387,118 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /v1/templates:
+    post:
+      tags: [Templates]
+      summary: Create a template
+      description: |
+        Creates a reusable template. Requires TemplateRepo to be enabled on the server.
+      parameters:
+        - $ref: "#/components/parameters/CorrelationHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTemplateRequest"
+      responses:
+        "201":
+          description: Created
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Template"
+        "400":
+          description: Bad Request (e.g. invalid_json, name_and_body_required)
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Service Unavailable (template repo disabled)
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Server Error
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/templates/{id}:
+    get:
+      tags: [Templates]
+      summary: Get template by ID
+      description: |
+        Fetches a template by id. Requires TemplateRepo to be enabled on the server.
+      parameters:
+        - $ref: "#/components/parameters/CorrelationHeader"
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: OK
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TemplateWithUpdatedAt"
+        "400":
+          description: Bad Request (e.g. missing_id)
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Not found
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Service Unavailable (template repo disabled)
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Server Error
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
 components:
   parameters:
     IdempotencyKey:
@@ -427,11 +547,26 @@ components:
           $ref: "#/components/schemas/Channel"
         content:
           type: string
+          description: |
+            Raw content. If template/templateId is provided, server will render final content and overwrite this field.
         priority:
           $ref: "#/components/schemas/Priority"
         scheduledAt:
           type: string
           description: RFC3339 or YYYY-MM-DD (UTC). If set, notification is scheduled and enqueued when due.
+        template:
+          type: string
+          nullable: true
+          description: Inline template body (e.g. "Hello {{name}}").
+        templateId:
+          type: string
+          nullable: true
+          description: Stored template id to render.
+        vars:
+          type: object
+          nullable: true
+          additionalProperties: true
+          description: Key-value variables used by template rendering.
 
     CreateNotificationResponse:
       type: object
@@ -477,13 +612,14 @@ components:
     NotificationDetail:
       type: object
       required:
-        [id, recipient, channel, priority, status, attemptCount, maxAttempts, correlationId, createdAt, updatedAt, attempts]
+        [id, recipient, channel, priority, status, content, attemptCount, maxAttempts, correlationId, createdAt, updatedAt, attempts]
       properties:
         id: { type: string }
         recipient: { type: string }
         channel: { $ref: "#/components/schemas/Channel" }
         priority: { $ref: "#/components/schemas/Priority" }
         status: { $ref: "#/components/schemas/NotificationStatus" }
+        content: { type: string }
         attemptCount: { type: integer }
         maxAttempts: { type: integer }
         nextRetryAt:
@@ -613,6 +749,38 @@ components:
               type: object
               additionalProperties:
                 type: integer
+
+    CreateTemplateRequest:
+      type: object
+      required: [name, body]
+      properties:
+        name:
+          type: string
+          description: Template name (unique or descriptive).
+        body:
+          type: string
+          description: Template body (e.g. "Hello {{name}}").
+
+    Template:
+      type: object
+      required: [id, name, body, createdAt]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        body: { type: string }
+        createdAt: { type: string }
+
+    TemplateWithUpdatedAt:
+      type: object
+      required: [id, name, body, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        body: { type: string }
+        createdAt: { type: string }
+        updatedAt:
+          type: string
+          nullable: true
 
     ErrorResponse:
       type: object
