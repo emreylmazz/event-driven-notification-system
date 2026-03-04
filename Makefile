@@ -1,33 +1,55 @@
-APP?=notify-system
+APP ?= notify-system
 
-.PHONY: test run-api run-worker run-scheduler tidy deps-up deps-down deps-logs migrate-up migrate-down
+GO ?= go
+GOLANGCI_LINT ?= golangci-lint
+COMPOSE ?= docker compose
+
+.PHONY: test race lint fmt tidy \
+	run-api run-worker run-scheduler \
+	deps-up deps-down deps-logs deps-ps \
+	migrate migrate-up migrate-down
 
 test:
-	go test ./...
+	$(GO) test ./...
+
+race:
+	$(GO) test -race ./...
+
+fmt:
+	$(GO) fmt ./...
+
+lint:
+	$(GOLANGCI_LINT) run --timeout=5m
 
 tidy:
-	go mod tidy
+	$(GO) mod tidy
 
 run-api:
-	go run ./cmd/api
+	$(GO) run ./cmd/api
 
 run-worker:
-	go run ./cmd/worker
+	$(GO) run ./cmd/worker
 
 run-scheduler:
-	go run ./cmd/scheduler
+	$(GO) run ./cmd/scheduler
 
 deps-up:
-	docker-compose up -d
+	$(COMPOSE) -p $(APP) up -d
 
 deps-down:
-	docker-compose down
+	$(COMPOSE) -p $(APP) down
 
 deps-logs:
-	docker-compose logs -f
+	$(COMPOSE) -p $(APP) logs -f
+
+deps-ps:
+	$(COMPOSE) -p $(APP) ps
+
+migrate:
+	$(GO) run ./cmd/migrate -direction=$(DIRECTION)
 
 migrate-up:
-	go run ./cmd/migrate -direction=up
+	$(MAKE) migrate DIRECTION=up
 
 migrate-down:
-	go run ./cmd/migrate -direction=down
+	$(MAKE) migrate DIRECTION=down
