@@ -198,6 +198,13 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 				req.Priority = "NORMAL"
 			}
 
+			finalContent, code, msg := applyInlineTemplate(req.Content, req.Template, req.Vars)
+			if code != 0 {
+				writeJSON(w, code, map[string]string{"error": msg})
+				return
+			}
+			req.Content = finalContent
+
 			if err := validateCreate(req); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
