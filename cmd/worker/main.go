@@ -92,21 +92,16 @@ func main() {
 					"from", fromKey,
 				)
 
-				// provider call
+				attemptNo := n.AttemptCount + 1
+				
 				start := time.Now()
 				status, raw, parsed, sendErr := prov.Send(ctx, provider.SendRequest{
 					To:      n.Recipient,
 					Channel: n.Channel,
 					Content: n.Content,
 				})
-
 				lat := int(time.Since(start).Milliseconds())
 				rawStr := string(raw)
-
-				// attempt log (attempt 1 for now)
-				statusPtr := &status
-				bodyPtr := &rawStr
-				latPtr := &lat
 
 				reqPayload := map[string]any{
 					"to":      n.Recipient,
@@ -114,21 +109,48 @@ func main() {
 					"content": n.Content,
 				}
 
+				statusPtr := &status
+				bodyPtr := &rawStr
+				latPtr := &lat
+
 				if sendErr != nil {
 					e := sendErr.Error()
 					errPtr := &e
 
-					if err := repo.AddAttempt(ctx, n.ID, 1, reqPayload, statusPtr, bodyPtr, errPtr, latPtr); err != nil {
+					if err := repo.AddAttempt(ctx, n.ID, attemptNo, reqPayload, statusPtr, bodyPtr, errPtr, latPtr); err != nil {
 						logger.Error("add attempt failed", "err", err, "id", n.ID)
 					}
-					if err := repo.MarkFailed(ctx, n.ID); err != nil {
-						logger.Error("mark failed db error", "err", err, "id", n.ID)
+
+					retryable := isRetryable(status, sendErr)
+
+					if attemptNo >= n.MaxAttempts || !retryable {
+						if err := repo.MarkFailedWithAttempt(ctx, n.ID, attemptNo); err != nil {
+							logger.Error("mark failed db error", "err", err, "id", n.ID)
+						}
+						logger.Error("notification failed",
+							"id", n.ID,
+							"attempt", attemptNo,
+							"maxAttempts", n.MaxAttempts,
+							"providerStatus", status,
+							"retryable", retryable,
+							"err", sendErr,
+						)
+						continue
 					}
 
-					logger.Error("provider send failed",
+					delay := backoffDelay(attemptNo)
+					next := time.Now().UTC().Add(delay)
+
+					if err := repo.ScheduleRetry(ctx, n.ID, attemptNo, next); err != nil {
+						logger.Error("schedule retry db error", "err", err, "id", n.ID)
+					}
+
+					logger.Error("provider send failed, retry scheduled",
 						"id", n.ID,
+						"attempt", attemptNo,
+						"maxAttempts", n.MaxAttempts,
 						"providerStatus", status,
-						"latencyMs", lat,
+						"retryAt", next.Format(time.RFC3339),
 						"err", sendErr,
 					)
 					continue
@@ -140,23 +162,53 @@ func main() {
 					providerMsgID = parsed.MessageID
 				}
 
-				if err := repo.AddAttempt(ctx, n.ID, 1, reqPayload, statusPtr, bodyPtr, nil, latPtr); err != nil {
+				if err := repo.AddAttempt(ctx, n.ID, attemptNo, reqPayload, statusPtr, bodyPtr, nil, latPtr); err != nil {
 					logger.Error("add attempt failed", "err", err, "id", n.ID)
 				}
-				if err := repo.MarkSent(ctx, n.ID, providerMsgID); err != nil {
+				if err := repo.MarkSentWithAttempt(ctx, n.ID, attemptNo, providerMsgID); err != nil {
 					logger.Error("mark sent db error", "err", err, "id", n.ID)
 				}
 
 				logger.Info("notification sent",
 					"id", n.ID,
+					"attempt", attemptNo,
 					"providerMessageId", providerMsgID,
 					"providerStatus", status,
 					"latencyMs", lat,
 				)
+
+
 			}
 		}()
 	}
 
 	<-ctx.Done()
 	logger.Info("worker stopped")
+}
+
+func isRetryable(status int, sendErr error) bool {
+	if sendErr == nil {
+		return false
+	}
+	if status == 0 {
+		return true // network/dial errors
+	}
+	if status == 429 {
+		return true
+	}
+	if status >= 500 {
+		return true
+	}
+	return false
+}
+
+func backoffDelay(attemptNo int) time.Duration {
+	// 1s,2s,4s,... cap 5m
+	d := time.Second << (attemptNo - 1)
+	if d > 5*time.Minute {
+		d = 5 * time.Minute
+	}
+	// jitter 0-250ms
+	j := time.Duration(time.Now().UnixNano()%250) * time.Millisecond
+	return d + j
 }

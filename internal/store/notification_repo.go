@@ -18,6 +18,8 @@ type Notification struct {
 	CorrelationID string
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
+	AttemptCount int
+	MaxAttempts  int
 }
 
 type NotificationRepo struct {
@@ -32,10 +34,10 @@ func (r *NotificationRepo) Create(ctx context.Context, n *Notification) error {
 	const q = `
 INSERT INTO notifications (recipient, channel, content, priority, status)
 VALUES ($1, $2, $3, $4, $5)
-RETURNING id, status, correlation_id, created_at, updated_at;
+RETURNING id, status, correlation_id, attempt_count, max_attempts, created_at, updated_at;
 `
 	row := r.pg.Pool.QueryRow(ctx, q, n.Recipient, n.Channel, n.Content, n.Priority, n.Status)
-	return row.Scan(&n.ID, &n.Status, &n.CorrelationID, &n.CreatedAt, &n.UpdatedAt)
+	return row.Scan(&n.ID, &n.Status, &n.CorrelationID, &n.AttemptCount, &n.MaxAttempts, &n.CreatedAt, &n.UpdatedAt)
 }
 
 func (r *NotificationRepo) SetStatusQueued(ctx context.Context, id string) error {
@@ -46,13 +48,23 @@ func (r *NotificationRepo) SetStatusQueued(ctx context.Context, id string) error
 
 func (r *NotificationRepo) GetByID(ctx context.Context, id string) (*Notification, error) {
 	const q = `
-SELECT id, recipient, channel, content, priority, status, correlation_id, created_at, updated_at
+SELECT id, recipient, channel, content, priority, status, correlation_id, attempt_count, max_attempts, created_at, updated_at
 FROM notifications
 WHERE id=$1;
 `
 	var n Notification
 	err := r.pg.Pool.QueryRow(ctx, q, id).Scan(
-		&n.ID, &n.Recipient, &n.Channel, &n.Content, &n.Priority, &n.Status, &n.CorrelationID, &n.CreatedAt, &n.UpdatedAt,
+		&n.ID,
+		&n.Recipient,
+		&n.Channel,
+		&n.Content,
+		&n.Priority,
+		&n.Status,
+		&n.CorrelationID,
+		&n.AttemptCount,
+		&n.MaxAttempts,
+		&n.CreatedAt,
+		&n.UpdatedAt,
 	)
 	if err != nil {
 		if err == pgx.ErrNoRows {
@@ -117,11 +129,21 @@ func (r *NotificationRepo) ClaimForProcessing(ctx context.Context, id string) (*
 UPDATE notifications
 SET status='PROCESSING'
 WHERE id=$1 AND status IN ('QUEUED','PENDING')
-RETURNING id, recipient, channel, content, priority, status, correlation_id, created_at, updated_at;
+RETURNING id, recipient, channel, content, priority, status, correlation_id, attempt_count, max_attempts, created_at, updated_at;
 `
 	var n Notification
 	err := r.pg.Pool.QueryRow(ctx, q, id).Scan(
-		&n.ID, &n.Recipient, &n.Channel, &n.Content, &n.Priority, &n.Status, &n.CorrelationID, &n.CreatedAt, &n.UpdatedAt,
+		&n.ID,
+		&n.Recipient,
+		&n.Channel,
+		&n.Content,
+		&n.Priority,
+		&n.Status,
+		&n.CorrelationID,
+		&n.AttemptCount,
+		&n.MaxAttempts,
+		&n.CreatedAt,
+		&n.UpdatedAt,
 	)
 	if err != nil {
 		if err == pgx.ErrNoRows {
@@ -160,3 +182,32 @@ VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7);
 	return err
 }
 
+func (r *NotificationRepo) MarkSentWithAttempt(ctx context.Context, id string, attemptCount int, providerMessageID string) error {
+	const q = `
+UPDATE notifications
+SET status='SENT', provider_message_id=$3, attempt_count=$2, next_retry_at=NULL
+WHERE id=$1;
+`
+	_, err := r.pg.Pool.Exec(ctx, q, id, attemptCount, providerMessageID)
+	return err
+}
+
+func (r *NotificationRepo) MarkFailedWithAttempt(ctx context.Context, id string, attemptCount int) error {
+	const q = `
+UPDATE notifications
+SET status='FAILED', attempt_count=$2, next_retry_at=NULL
+WHERE id=$1;
+`
+	_, err := r.pg.Pool.Exec(ctx, q, id, attemptCount)
+	return err
+}
+
+func (r *NotificationRepo) ScheduleRetry(ctx context.Context, id string, attemptCount int, nextRetryAt time.Time) error {
+	const q = `
+UPDATE notifications
+SET status='PENDING', attempt_count=$2, next_retry_at=$3
+WHERE id=$1;
+`
+	_, err := r.pg.Pool.Exec(ctx, q, id, attemptCount, nextRetryAt)
+	return err
+}
