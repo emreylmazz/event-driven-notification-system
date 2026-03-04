@@ -66,7 +66,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/HealthResponse"
         "503":
-          description: Degraded
+          description: Degraded OR deps unavailable
           headers:
             X-Correlation-Id:
               $ref: "#/components/headers/CorrelationHeader"
@@ -74,6 +74,10 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthResponse"
+            text/plain:
+              schema:
+                type: string
+              example: ok
 
   /metrics:
     get:
@@ -99,6 +103,25 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/MetricsResponse"
+        "503":
+          description: Metrics unavailable (deps not wired)
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: "# metrics unavailable (no deps)\n"
+        "500":
+          description: Server Error
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /v1/notifications:
     get:
@@ -151,6 +174,15 @@ paths:
                 $ref: "#/components/schemas/ListNotificationsResponse"
         "400":
           description: Bad Request (e.g. invalid_from, invalid_to)
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Server Error
           headers:
             X-Correlation-Id:
               $ref: "#/components/headers/CorrelationHeader"
@@ -243,6 +275,15 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Server Error
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /v1/notifications/{id}/cancel:
     post:
@@ -283,6 +324,15 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/NotCancelableResponse"
+        "500":
+          description: Server Error
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /v1/notifications/batch:
     post:
@@ -377,8 +427,26 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BatchSummaryResponse"
+        "400":
+          description: Bad Request (missing_batch_id)
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Not found
+          headers:
+            X-Correlation-Id:
+              $ref: "#/components/headers/CorrelationHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Server Error
           headers:
             X-Correlation-Id:
               $ref: "#/components/headers/CorrelationHeader"
@@ -604,10 +672,15 @@ components:
         maxAttempts: { type: integer }
         nextRetryAt:
           type: string
+          format: date-time
           nullable: true
         correlationId: { type: string }
-        createdAt: { type: string }
-        updatedAt: { type: string }
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
 
     NotificationDetail:
       type: object
@@ -624,10 +697,15 @@ components:
         maxAttempts: { type: integer }
         nextRetryAt:
           type: string
+          format: date-time
           nullable: true
         correlationId: { type: string }
-        createdAt: { type: string }
-        updatedAt: { type: string }
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
         attempts:
           type: array
           items:
@@ -649,6 +727,7 @@ components:
           nullable: true
         createdAt:
           type: string
+          format: date-time
 
     CreateBatchRequest:
       type: object
@@ -676,7 +755,9 @@ components:
       properties:
         batchId: { type: string }
         requestedCount: { type: integer }
-        createdAt: { type: string }
+        createdAt:
+          type: string
+          format: date-time
         total: { type: integer }
         breakdown:
           type: object
@@ -721,14 +802,18 @@ components:
         status: { type: string }
         db: { type: string }
         redis: { type: string }
-        time: { type: string }
+        time:
+          type: string
+          format: date-time
 
     MetricsResponse:
       type: object
       required: [windowSeconds, since, results, attempts, queues]
       properties:
         windowSeconds: { type: integer }
-        since: { type: string }
+        since:
+          type: string
+          format: date-time
         results:
           type: object
           required: [sent, failed]
@@ -768,7 +853,9 @@ components:
         id: { type: string }
         name: { type: string }
         body: { type: string }
-        createdAt: { type: string }
+        createdAt:
+          type: string
+          format: date-time
 
     TemplateWithUpdatedAt:
       type: object
@@ -777,9 +864,12 @@ components:
         id: { type: string }
         name: { type: string }
         body: { type: string }
-        createdAt: { type: string }
+        createdAt:
+          type: string
+          format: date-time
         updatedAt:
           type: string
+          format: date-time
           nullable: true
 
     ErrorResponse:
