@@ -1,6 +1,6 @@
 APP?=notify-system
 
-.PHONY: test run-api run-worker run-scheduler tidy
+.PHONY: test run-api run-worker run-scheduler tidy deps-up deps-down deps-logs
 
 test:
 	go test ./...
@@ -16,3 +16,12 @@ run-worker:
 
 run-scheduler:
 	go run ./cmd/scheduler
+
+deps-up:
+	docker-compose up -d
+
+deps-down:
+	docker-compose down
+
+deps-logs:
+	docker-compose logs -f
