@@ -11,8 +11,45 @@ import (
 	"github.com/Kite1717/event-driven-notification-system/internal/observability"
 	"github.com/Kite1717/event-driven-notification-system/internal/provider"
 	"github.com/Kite1717/event-driven-notification-system/internal/queue"
+	"github.com/Kite1717/event-driven-notification-system/internal/realtime"
 	"github.com/Kite1717/event-driven-notification-system/internal/store"
 )
+
+func publishScheduledUpdate(ctx context.Context, rds *queue.Redis, id string, attemptCount int, next time.Time) {
+	realtime.PublishUpdate(ctx, rds, realtime.UpdateMessage{
+		NotificationID: id,
+		Status:         "SCHEDULED",
+		AttemptCount:   attemptCount,
+		NextRetryAt:    &next,
+		UpdatedAt:      time.Now().UTC(),
+	})
+}
+
+func publishTerminalUpdate(ctx context.Context, rds *queue.Redis, id string, status string, attemptCount int) {
+	realtime.PublishUpdate(ctx, rds, realtime.UpdateMessage{
+		NotificationID: id,
+		Status:         status,
+		AttemptCount:   attemptCount,
+		UpdatedAt:      time.Now().UTC(),
+	})
+}
+
+func publishUpdate(ctx context.Context, rds *queue.Redis, n *store.Notification) {
+	if n == nil {
+		return
+	}
+
+	realtime.PublishUpdate(ctx, rds, realtime.UpdateMessage{
+		NotificationID: n.ID,
+		Status:         n.Status,
+		AttemptCount:   n.AttemptCount,
+		NextRetryAt:    n.NextRetryAt,
+		UpdatedAt:      time.Now().UTC(),
+		CorrelationID:  n.CorrelationID,
+		Channel:        n.Channel,
+		Priority:       n.Priority,
+	})
+}
 
 func main() {
 	cfg := config.MustLoad()
@@ -84,6 +121,8 @@ func main() {
 					continue
 				}
 
+				publishUpdate(ctx, rds, n)
+
 				logger.Info("claimed notification",
 					"id", n.ID,
 					"channel", n.Channel,
@@ -108,6 +147,7 @@ func main() {
 					if err := repo.ScheduleRetry(ctx, n.ID, n.AttemptCount, next); err != nil {
 						logger.Error("schedule retry (rate limited) failed", "err", err, "id", n.ID)
 					}
+					publishScheduledUpdate(ctx, rds, n.ID, n.AttemptCount, next)
 					logger.Info("rate limited, retry scheduled", "id", n.ID, "channel", n.Channel, "retryAt", next.Format(time.RFC3339))
 					continue
 				}
@@ -146,6 +186,8 @@ func main() {
 					if attemptNo >= n.MaxAttempts || !retryable {
 						if err := repo.MarkFailedWithAttempt(ctx, n.ID, attemptNo); err != nil {
 							logger.Error("mark failed db error", "err", err, "id", n.ID)
+						} else {
+							publishTerminalUpdate(ctx, rds, n.ID, "FAILED", attemptNo)
 						}
 						logger.Error("notification failed",
 							"id", n.ID,
@@ -164,6 +206,7 @@ func main() {
 					if err := repo.ScheduleRetry(ctx, n.ID, attemptNo, next); err != nil {
 						logger.Error("schedule retry db error", "err", err, "id", n.ID)
 					}
+					publishScheduledUpdate(ctx, rds, n.ID, attemptNo, next)
 
 					logger.Error("provider send failed, retry scheduled",
 						"id", n.ID,
@@ -187,6 +230,8 @@ func main() {
 				}
 				if err := repo.MarkSentWithAttempt(ctx, n.ID, attemptNo, providerMsgID); err != nil {
 					logger.Error("mark sent db error", "err", err, "id", n.ID)
+				} else {
+					publishTerminalUpdate(ctx, rds, n.ID, "SENT", attemptNo)
 				}
 
 				logger.Info("notification sent",
@@ -196,7 +241,6 @@ func main() {
 					"providerStatus", status,
 					"latencyMs", lat,
 				)
-
 
 			}
 		}()

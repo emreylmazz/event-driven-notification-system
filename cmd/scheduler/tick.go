@@ -4,6 +4,8 @@ import (
 	"context"
 	"time"
 
+	"github.com/Kite1717/event-driven-notification-system/internal/realtime"
+	"github.com/Kite1717/event-driven-notification-system/internal/queue"
 	"github.com/Kite1717/event-driven-notification-system/internal/store"
 )
 
@@ -23,7 +25,7 @@ type schedulerEnqueuer interface {
 	Enqueue(ctx context.Context, channel, priority, id string) error
 }
 
-func runSchedulerTick(ctx context.Context, repo schedulerRepo, enq schedulerEnqueuer, stuckAfter time.Duration) error {
+func runSchedulerTick(ctx context.Context, repo schedulerRepo, enq schedulerEnqueuer, stuckAfter time.Duration, rds *queue.Redis) error {
 	// 1) Re-enqueue due retries
 	items, err := repo.ListDueRetries(ctx, 50)
 	if err == nil {
@@ -32,6 +34,7 @@ func runSchedulerTick(ctx context.Context, repo schedulerRepo, enq schedulerEnqu
 				continue
 			}
 			_ = repo.MarkQueuedAfterRetry(ctx, n.ID)
+			realtime.PublishUpdate(ctx, rds, realtime.UpdateMessage{NotificationID: n.ID, Status: "QUEUED", UpdatedAt: time.Now().UTC(), Channel: n.Channel, Priority: n.Priority})
 		}
 	}
 
@@ -41,8 +44,10 @@ func runSchedulerTick(ctx context.Context, repo schedulerRepo, enq schedulerEnqu
 		for _, x := range due {
 			if err := enq.Enqueue(ctx, x.Channel, x.Priority, x.ID); err != nil {
 				_ = repo.MarkFailed(ctx, x.ID)
+				realtime.PublishUpdate(ctx, rds, realtime.UpdateMessage{NotificationID: x.ID, Status: "FAILED", UpdatedAt: time.Now().UTC(), Channel: x.Channel, Priority: x.Priority})
 				continue
 			}
+			realtime.PublishUpdate(ctx, rds, realtime.UpdateMessage{NotificationID: x.ID, Status: "QUEUED", UpdatedAt: time.Now().UTC(), Channel: x.Channel, Priority: x.Priority})
 		}
 	}
 

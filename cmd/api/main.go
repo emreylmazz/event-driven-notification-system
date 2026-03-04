@@ -12,6 +12,7 @@ import (
 	"github.com/Kite1717/event-driven-notification-system/internal/httpapi"
 	"github.com/Kite1717/event-driven-notification-system/internal/observability"
 	"github.com/Kite1717/event-driven-notification-system/internal/queue"
+	"github.com/Kite1717/event-driven-notification-system/internal/realtime"
 	"github.com/Kite1717/event-driven-notification-system/internal/store"
 )
 
@@ -35,6 +36,11 @@ func main() {
 	}
 	defer func() { _ = rds.Close() }()
 
+	// realtime hub (Redis PubSub -> WS)
+	hub := realtime.NewHub(rds)
+	hub.Start()
+	defer hub.Close()
+
 	// deps
 	repo := store.NewNotificationRepo(pg)
 	enq := queue.NewEnqueuer(rds)
@@ -46,6 +52,7 @@ func main() {
 		Repo:         repo,
 		Enqueuer:     enq,
 		TemplateRepo: tplRepo,
+		Hub:          hub,
 	}
 
 	logger.Info("api starting", "addr", cfg.APIAddr, "env", cfg.AppEnv)

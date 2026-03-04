@@ -76,7 +76,7 @@ func TestRunSchedulerTick_ReenqueueRetries_AndMarkQueued(t *testing.T) {
 	}
 	e := &fakeEnq{}
 
-	err := runSchedulerTick(context.Background(), r, e, 30*time.Second)
+	err := runSchedulerTick(context.Background(), r, e, 30*time.Second, nil)
 	if err != nil {
 		t.Fatalf("expected nil, got %v", err)
 	}
@@ -99,7 +99,7 @@ func TestRunSchedulerTick_ScheduledEnqueueFail_MarksFailed(t *testing.T) {
 	}
 	e := &fakeEnq{failIDs: map[string]bool{"s1": true}}
 
-	err := runSchedulerTick(context.Background(), r, e, 30*time.Second)
+	err := runSchedulerTick(context.Background(), r, e, 30*time.Second, nil)
 	if err != nil {
 		t.Fatalf("expected nil, got %v", err)
 	}
@@ -118,7 +118,7 @@ func TestRunSchedulerTick_StuckProcessing_RecoverOrFail(t *testing.T) {
 	}
 	e := &fakeEnq{}
 
-	err := runSchedulerTick(context.Background(), r, e, 30*time.Second)
+	err := runSchedulerTick(context.Background(), r, e, 30*time.Second, nil)
 	if err != nil {
 		t.Fatalf("expected nil, got %v", err)
 	}
@@ -135,7 +135,7 @@ func TestRunSchedulerTick_ListStuckError_ReturnsError(t *testing.T) {
 	r := &fakeRepo{errListStuck: errors.New("db down")}
 	e := &fakeEnq{}
 
-	err := runSchedulerTick(context.Background(), r, e, 30*time.Second)
+	err := runSchedulerTick(context.Background(), r, e, 30*time.Second, nil)
 	if err == nil {
 		t.Fatalf("expected error")
 	}

@@ -11,6 +11,7 @@ import (
 	"github.com/Kite1717/event-driven-notification-system/internal/config"
 	"github.com/Kite1717/event-driven-notification-system/internal/observability"
 	"github.com/Kite1717/event-driven-notification-system/internal/queue"
+	"github.com/Kite1717/event-driven-notification-system/internal/realtime"
 	"github.com/Kite1717/event-driven-notification-system/internal/store"
 )
 
@@ -27,6 +28,7 @@ type RouterDeps struct {
 	Repo         *store.NotificationRepo
 	Enqueuer     *queue.Enqueuer
 	TemplateRepo *store.TemplateRepo
+	Hub          *realtime.Hub
 }
 
 func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps) http.Handler {
@@ -47,6 +49,15 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 			return
 		}
 		serveDocs(w, r)
+	})
+
+	// WebSocket updates (status push)
+	mux.HandleFunc("/ws/notifications", func(w http.ResponseWriter, r *http.Request) {
+		if deps.Hub == nil {
+			w.WriteHeader(http.StatusNotImplemented)
+			return
+		}
+		deps.Hub.ServeWS(w, r)
 	})
 
 	// healthz
@@ -299,6 +310,15 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 				return
 			}
 
+			realtime.PublishUpdate(r.Context(), deps.Redis, realtime.UpdateMessage{
+				NotificationID: n.ID,
+				Status:         "QUEUED",
+				UpdatedAt:      time.Now().UTC(),
+				CorrelationID:  n.CorrelationID,
+				Channel:        n.Channel,
+				Priority:       n.Priority,
+			})
+
 			resp := CreateNotificationResponse{
 				ID:            n.ID,
 				Status:        "QUEUED",
@@ -428,6 +448,12 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 				})
 				return
 			}
+
+			realtime.PublishUpdate(r.Context(), deps.Redis, realtime.UpdateMessage{
+				NotificationID: id,
+				Status:         "CANCELED",
+				UpdatedAt:      time.Now().UTC(),
+			})
 
 			writeJSON(w, http.StatusOK, map[string]any{
 				"id":     id,

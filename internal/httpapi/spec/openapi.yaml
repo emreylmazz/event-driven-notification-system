@@ -15,6 +15,25 @@ tags:
   - name: Observability
 
 paths:
+/ws/notifications:
+  get:
+    summary: WebSocket for real-time notification status updates
+    description: |
+      Upgrades the connection to a WebSocket (HTTP 101). After connecting,
+      send JSON messages to subscribe/unsubscribe to updates:
+        - {"action":"subscribe","notificationId":"<id>"}
+        - {"action":"unsubscribe","notificationId":"<id>"}
+      Server pushes messages shaped like:
+        {"type":"notification.updated","notificationId":"...","status":"QUEUED|PROCESSING|SCHEDULED|SENT|FAILED|CANCELED","updatedAt":"..."}
+    parameters:
+      - in: query
+        name: notificationId
+        schema: { type: string }
+        required: false
+        description: Optional initial subscription.
+    responses:
+      "101":
+        description: Switching Protocols (WebSocket upgrade)
   /openapi.yaml:
     get:
       tags: [Observability]

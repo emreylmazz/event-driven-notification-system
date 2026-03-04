@@ -51,7 +51,7 @@ func main() {
 			return
 
 		case <-ticker.C:
-			_ = runSchedulerTick(ctx, repo, enq, stuckAfter)
+			_ = runSchedulerTick(ctx, repo, enq, stuckAfter, rds)
 		}
 	}
 }
