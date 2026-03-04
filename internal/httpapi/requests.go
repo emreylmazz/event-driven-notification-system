@@ -6,8 +6,9 @@ type CreateNotificationRequest struct {
 	Content     string            `json:"content"`
 	Priority    string            `json:"priority"` // HIGH|NORMAL|LOW
 	ScheduledAt string            `json:"scheduledAt,omitempty"`
-	Template    string            `json:"template,omitempty"`
+	TemplateID  string            `json:"templateId,omitempty"`
 	Vars        map[string]string `json:"vars,omitempty"`
+	Template    string            `json:"template,omitempty"`
 }
 
 type CreateNotificationResponse struct {
@@ -24,4 +25,9 @@ type CreateBatchResponse struct {
 	BatchID         string   `json:"batchId"`
 	RequestedCount  int      `json:"requestedCount"`
 	NotificationIDs []string `json:"notificationIds"`
+}
+
+type CreateTemplateRequest struct {
+	Name string `json:"name"`
+	Body string `json:"body"`
 }

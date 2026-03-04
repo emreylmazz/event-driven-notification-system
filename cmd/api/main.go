@@ -38,12 +38,14 @@ func main() {
 	// deps
 	repo := store.NewNotificationRepo(pg)
 	enq := queue.NewEnqueuer(rds)
+	tplRepo := store.NewTemplateRepo(pg)
 
 	deps := httpapi.RouterDeps{
-		PG:       pg,
-		Redis:    rds,
-		Repo:     repo,
-		Enqueuer: enq,
+		PG:           pg,
+		Redis:        rds,
+		Repo:         repo,
+		Enqueuer:     enq,
+		TemplateRepo: tplRepo,
 	}
 
 	logger.Info("api starting", "addr", cfg.APIAddr, "env", cfg.AppEnv)

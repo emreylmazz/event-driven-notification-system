@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -35,4 +36,8 @@ func (p *Postgres) Ping(ctx context.Context) error {
 
 func (p *Postgres) Close() {
 	p.Pool.Close()
+}
+
+func isNoRows(err error) bool {
+	return err == sql.ErrNoRows
 }

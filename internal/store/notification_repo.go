@@ -20,17 +20,17 @@ type Notification struct {
 	CorrelationID string
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
-	AttemptCount int
-	MaxAttempts  int
-	NextRetryAt  *time.Time
+	AttemptCount  int
+	MaxAttempts   int
+	NextRetryAt   *time.Time
 }
 
 type Attempt struct {
-	AttemptNo     int
+	AttemptNo      int
 	ResponseStatus *int
-	Error         *string
-	LatencyMs     *int
-	CreatedAt     time.Time
+	Error          *string
+	LatencyMs      *int
+	CreatedAt      time.Time
 }
 
 type ListNotificationsFilter struct {
@@ -47,14 +47,14 @@ type BatchSummary struct {
 	RequestedCount int
 	CreatedAt      time.Time
 
-	Total       int
-	Pending     int
-	Queued      int
-	Processing  int
-	Sent        int
-	Failed      int
-	Canceled    int
-	Scheduled   int
+	Total      int
+	Pending    int
+	Queued     int
+	Processing int
+	Sent       int
+	Failed     int
+	Canceled   int
+	Scheduled  int
 }
 
 type ListByBatchFilter struct {
@@ -70,8 +70,8 @@ type DueScheduledNotification struct {
 }
 
 type MetricsWindow struct {
-	Sent   int
-	Failed int
+	Sent         int
+	Failed       int
 	AvgLatencyMs int
 }
 
@@ -308,7 +308,6 @@ WHERE id=$1;
 	return err
 }
 
-
 func (r *NotificationRepo) ListStuckProcessing(ctx context.Context, olderThan time.Duration, limit int) ([]Notification, error) {
 	const q = `
 SELECT id, attempt_count, max_attempts
@@ -381,7 +380,6 @@ ORDER BY attempt_no ASC;
 	}
 	return out, rows.Err()
 }
-
 
 func (r *NotificationRepo) ListNotifications(ctx context.Context, f ListNotificationsFilter) (items []Notification, total int, err error) {
 	// defaults
@@ -553,7 +551,6 @@ RETURNING id;
 	}
 	return id, nil
 }
-
 
 func (r *NotificationRepo) CreateNotificationsForBatch(ctx context.Context, batchID string, items []*Notification) error {
 	tx, err := r.pg.Pool.Begin(ctx)
@@ -802,4 +799,3 @@ WHERE created_at >= $1 AND latency_ms IS NOT NULL;
 	}
 	return avgMs, nil
 }
-

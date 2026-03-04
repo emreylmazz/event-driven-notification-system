@@ -22,10 +22,11 @@ type healthResponse struct {
 }
 
 type RouterDeps struct {
-	PG       *store.Postgres
-	Redis    *queue.Redis
-	Repo     *store.NotificationRepo
-	Enqueuer *queue.Enqueuer
+	PG           *store.Postgres
+	Redis        *queue.Redis
+	Repo         *store.NotificationRepo
+	Enqueuer     *queue.Enqueuer
+	TemplateRepo *store.TemplateRepo
 }
 
 func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps) http.Handler {
@@ -198,7 +199,14 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 				req.Priority = "NORMAL"
 			}
 
-			finalContent, code, msg := applyInlineTemplate(req.Content, req.Template, req.Vars)
+			finalContent, code, msg := applyTemplate(
+				r.Context(),
+				deps.TemplateRepo,
+				req.Content,
+				req.Template,
+				req.TemplateID,
+				req.Vars,
+			)
 			if code != 0 {
 				writeJSON(w, code, map[string]string{"error": msg})
 				return
@@ -363,6 +371,7 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 				"channel":       n.Channel,
 				"priority":      n.Priority,
 				"status":        n.Status,
+				"content":       n.Content,
 				"attemptCount":  n.AttemptCount,
 				"maxAttempts":   n.MaxAttempts,
 				"nextRetryAt":   n.NextRetryAt,
@@ -736,6 +745,84 @@ func NewRouter(cfg config.Config, logger *observability.Logger, deps RouterDeps)
 				"totalDepth": totalDepth,
 				"depth":      queueDepth,
 			},
+		})
+	})
+
+	mux.HandleFunc("/v1/templates", func(w http.ResponseWriter, r *http.Request) {
+		lg := observability.LoggerFromContext(r.Context(), logger)
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if deps.TemplateRepo == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "template_repo_unavailable"})
+			return
+		}
+
+		var req CreateTemplateRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+			return
+		}
+		req.Name = strings.TrimSpace(req.Name)
+		req.Body = strings.TrimSpace(req.Body)
+
+		if req.Name == "" || req.Body == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name_and_body_required"})
+			return
+		}
+
+		tpl, err := deps.TemplateRepo.Create(r.Context(), req.Name, req.Body)
+		if err != nil {
+			lg.Error("create template failed", "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
+			return
+		}
+
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"id":        tpl.ID,
+			"name":      tpl.Name,
+			"body":      tpl.Body,
+			"createdAt": tpl.CreatedAt,
+		})
+	})
+
+	mux.HandleFunc("/v1/templates/", func(w http.ResponseWriter, r *http.Request) {
+		lg := observability.LoggerFromContext(r.Context(), logger)
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if deps.TemplateRepo == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "template_repo_unavailable"})
+			return
+		}
+
+		id := strings.TrimPrefix(r.URL.Path, "/v1/templates/")
+		id = strings.Trim(id, "/")
+		id = strings.TrimSpace(id)
+		if id == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing_id"})
+			return
+		}
+
+		tpl, err := deps.TemplateRepo.GetByID(r.Context(), id)
+		if err != nil {
+			lg.Error("get template failed", "err", err, "id", id)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db_error"})
+			return
+		}
+		if tpl == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+			return
+		}
+
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id":        tpl.ID,
+			"name":      tpl.Name,
+			"body":      tpl.Body,
+			"createdAt": tpl.CreatedAt,
+			"updatedAt": tpl.UpdatedAt,
 		})
 	})
 
